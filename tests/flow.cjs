@@ -99,6 +99,7 @@ w.HTMLDialogElement.prototype.showModal = function () {
 };
 w.HTMLDialogElement.prototype.close = function () {
   this.removeAttribute("open");
+  w.setTimeout(() => this.dispatchEvent(new w.Event("close")), 0);
 };
 
 w.eval(code);
@@ -146,9 +147,25 @@ async function modal(values = {}) {
   set(".draft [name=spec]", "500g");
   set(".draft [name=quantity]", "2瓶");
   set(".draft [name=vendor]", "待定");
-  assert.match(w.sessionStorage.getItem("lab-draft:member"), /试剂/);
+  assert.match(w.localStorage.getItem("lab-draft:member"), /试剂/);
+  click('[data-type="test"]');
+  assert.match(
+    w.document.querySelector("#modal-title").textContent,
+    /切换申请类型/,
+  );
+  click("#modal-cancel");
+  await tick();
+  assert.equal(
+    w.document.querySelector('[data-type="drug"]').getAttribute("aria-pressed"),
+    "true",
+  );
+  click('[data-type="test"]');
+  await modal();
+  assert.equal(w.document.querySelector(".draft [name=name]").value, "试剂");
+  click('[data-type="drug"]');
+  await modal();
   nav("mine");
-  assert.equal(w.location.hash, "#mine");
+  assert.equal(w.location.hash, "#/mine");
   w.location.hash = "#new";
   w.dispatchEvent(new w.HashChangeEvent("hashchange"));
   assert.equal(w.document.querySelector(".draft [name=name]").value, "试剂");
@@ -161,7 +178,7 @@ async function modal(values = {}) {
   await tick();
   let o = Object.values(data.orders)[0];
   assert.match(o.id, /^REQ-\d{8}-[A-Z0-9]{4}$/);
-  assert.equal(w.sessionStorage.getItem("lab-draft:member"), null);
+  assert.equal(w.localStorage.getItem("lab-draft:member"), null);
   assert.equal(Object.values(o.items)[0].status, "pending");
   click("#logout");
   set("[name=name]", "管理员");
@@ -364,6 +381,12 @@ async function modal(values = {}) {
   assert.equal(item.status, "done");
   nav("stats");
   assert.match(w.document.querySelector("#app").textContent, /300\.00/);
+  click("#pick-month");
+  await modal({ year: "2027", month: "01" });
+  assert.equal(
+    w.document.querySelector(".stats-display").textContent,
+    "−¥100.00",
+  );
   click("#logout");
   set("[name=name]", "管理员");
   set("[name=password]", "secret");
@@ -527,6 +550,7 @@ async function modal(values = {}) {
   submit("#login");
   await tick();
   nav("mine");
+  click('[data-mine-tab="ended"]');
   const repeatSelector = `[data-act="copy"][data-o="${o.id}"][data-i="${Object.keys(data.orders[o.id].items)[0]}"]`;
   assert.ok(w.document.querySelector(repeatSelector));
   assert.match(
@@ -534,9 +558,9 @@ async function modal(values = {}) {
     /再来一单/,
   );
   click(repeatSelector);
-  assert.equal(w.location.hash, "#new");
+  assert.equal(w.location.hash, "#/new");
   assert.equal(w.document.querySelector('.draft [name="name"]').value, "试剂");
-  assert.ok(w.sessionStorage.getItem("lab-draft:member"));
+  assert.ok(w.localStorage.getItem("lab-draft:member"));
   nav("logs");
   assert.equal(w.document.querySelector("#clear-logs"), null);
   assert.doesNotMatch(
@@ -544,7 +568,7 @@ async function modal(values = {}) {
     /清除日志/,
   );
   click("#logout");
-  assert.equal(w.sessionStorage.getItem("lab-draft:member"), null);
+  assert.equal(w.localStorage.getItem("lab-draft:member"), null);
   data.users.fresh = {
     name: "新成员",
     roles: {},

@@ -13,6 +13,15 @@ const $ = (s) => document.querySelector(s),
         })[c],
     );
 const money = (n) => (Number(n || 0) / 100).toFixed(2),
+  fmtMoney = (n) => {
+    const neg = Number(n || 0) < 0;
+    const abs = Math.abs(Number(n || 0)) / 100;
+    const str = abs.toLocaleString("zh-CN", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    return (neg ? "−¥" : "¥") + str;
+  },
   cents = (s) => {
     if (!/^\d+(\.\d{1,2})?$/.test(String(s)))
       throw Error("金额须为非负数，最多两位小数");
@@ -24,25 +33,66 @@ const money = (n) => (Number(n || 0) / 100).toFixed(2),
 const id = () =>
     Date.now().toString(36) + Math.random().toString(36).slice(2, 10),
   date = (t) => new Date(t).toLocaleString("zh-CN"),
-  today = () =>
-    new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
+  shortDate = (t) => {
+    if (!t) return "";
+    const d = new Date(t);
+    const pad = (v) => String(v).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  },
+  dayOffset = (offsetDays = 0) =>
+    new Date(
+      Date.now() +
+        offsetDays * 86400000 -
+        new Date().getTimezoneOffset() * 60000,
+    )
+      .toISOString()
+      .slice(0, 10),
+  today = () => dayOffset(0),
+  relTime = (t) => {
+    if (!t) return "";
+    const diff = Date.now() - t;
+    if (diff < 60000) return "刚刚";
+    if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
+    if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`;
+    const days = Math.floor(diff / 86400000);
+    if (days < 30) return `${days} 天前`;
+    return shortDate(t);
+  },
+  dayGroupLabel = (t) => {
+    const d = new Date(t - new Date().getTimezoneOffset() * 60000)
       .toISOString()
       .slice(0, 10);
+    if (d === today()) return "今天";
+    if (d === dayOffset(-1)) return "昨天";
+    const [y, m, day] = d.split("-");
+    return `${y} 年 ${Number(m)} 月 ${Number(day)} 日`;
+  };
 const requestId = () =>
   `REQ-${today().replace(/-/g, "")}-${Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, "0")}`;
 const link = (s) => {
   try {
     const u = new URL(s);
     if (u.protocol === "https:" || u.protocol === "http:")
-      return `<a href="${esc(u.href)}" target="_blank" rel="noopener noreferrer">${esc(s)}</a>`;
+      return `<a href="${esc(u.href)}" target="_blank" rel="noopener noreferrer">${esc(s)} ↗</a>`;
   } catch {}
   return esc(s);
 };
 const E = esc,
   val = (name, root = document) =>
     root.querySelector(`[name="${name}"]`)?.value.trim() || "",
-  field = (name, label, value = "", required = true, type = "text") =>
-    `<label><span>${label}${required ? " *" : ""}</span><input name="${name}" type="${type}" ${type === "number" ? 'step="0.01" min="0" inputmode="decimal"' : ""} value="${E(value)}" ${required ? "required" : ""}></label>`;
+  field = (
+    name,
+    label,
+    value = "",
+    required = true,
+    type = "text",
+    extra = "",
+  ) =>
+    `<label><span>${label}${required ? "" : '<span class="opt-tag">（选填）</span>'}</span><input name="${name}" type="${type}" ${type === "number" ? 'step="0.01" min="0" inputmode="decimal"' : ""} value="${E(value)}" ${required ? "required" : ""} ${extra}></label>`,
+  moneyField = (name, label, value = "") =>
+    `<label><span>${label}</span><div class="money-input-wrap"><span class="money-prefix">¥</span><input name="${name}" type="number" step="0.01" min="0" inputmode="decimal" value="${E(value)}" placeholder="0.00" required></div></label>`,
+  dayField = (name, label, value = today()) =>
+    `<label><span>${label}</span><input name="${name}" type="date" value="${E(value)}" required><div class="day-shortcuts"><button type="button" class="pill-btn" data-set-day="${today()}">今天</button><button type="button" class="pill-btn" data-set-day="${dayOffset(-1)}">昨天</button></div></label>`;
 let db,
   state = {},
   session,
@@ -57,7 +107,9 @@ let db,
   buyTab = "pending",
   pendingRedraw = false,
   timeoutUncertain = false,
-  cancelModal = null;
+  cancelModal = null,
+  recentOrderId = null,
+  mineTab = "ongoing";
 const PAGES = [
   "new",
   "mine",
@@ -73,6 +125,27 @@ const PAGES = [
 ];
 const filterMemory = { history: {}, logs: {} };
 const uncertainTransactions = new Set();
+
+function updateBanner() {
+  const el = $("#update-banner");
+  if (!el) return;
+  el.hidden = !pendingRedraw;
+}
+const secondaryPages = [
+  "history",
+  "stats",
+  "logs",
+  "people",
+  "backup",
+  "password",
+];
+const pageHash = (key) =>
+  secondaryPages.includes(key) ? `#/more/${key}` : `#/${key}`;
+function parsePageHash() {
+  return PAGES.find((key) =>
+    [pageHash(key), `#${key}`].includes(location.hash),
+  );
+}
 function goPage(next) {
   if (!PAGES.includes(next)) next = "new";
   if (page === "new" && next !== "new") saveDraft();
@@ -80,11 +153,12 @@ function goPage(next) {
   page = next;
   editing = false;
   pendingRedraw = false;
-  if (location.hash !== `#${next}`) location.hash = next;
+  updateBanner();
+  if (location.hash !== pageHash(next)) location.hash = pageHash(next);
   render();
 }
 window.addEventListener("hashchange", () => {
-  const next = location.hash.slice(1);
+  const next = parsePageHash();
   if (next === page) return;
   if (cancelModal) cancelModal();
   if (page === "new") saveDraft();
@@ -92,35 +166,52 @@ window.addEventListener("hashchange", () => {
   if (page === "buy") buyTab = "pending";
   editing = false;
   pendingRedraw = false;
+  updateBanner();
   render();
 });
+
 const role = (r) => !!(session?.roles?.admin || session?.roles?.[r]);
 function updateNetworkWarning() {
   const warning = $("#network-warning");
   if (!warning) return;
   warning.textContent = timeoutUncertain
     ? "操作超时，结果可能已提交；请先核对后再重试。"
-    : "网络未连接，请检查网络。";
+    : "网络已断开，恢复后自动同步。";
   warning.hidden = connectionState !== false && !timeoutUncertain;
+  const submit = $("#modal button[type=submit]");
+  if (submit && $("#modal").open && $("#modal").dataset.readOnly !== "true")
+    submit.disabled = connectionState === false;
 }
-function toast(s) {
+function toast(s, isError = false) {
   const el = $("#toast");
   el.textContent = s;
+  el.classList.toggle("is-error", !!isError);
   el.style.display = "block";
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.style.display = "none"), 4000);
+  toastTimer = setTimeout(
+    () => (el.style.display = "none"),
+    isError ? 4000 : 2500,
+  );
 }
 // A single dialog is reused for forms and confirmations; closing it never saves.
 function modalForm({
   title,
   description = "",
+  readOnly = false,
   fields = "",
   submit = "保存",
   danger = false,
 }) {
   const dialog = $("#modal");
   if (dialog.open) return Promise.resolve(null);
-  dialog.innerHTML = `<form id="modal-form" class="modal-sheet"><div class="sheet-handle"></div><div class="modal-head"><div><h2 id="modal-title">${E(title)}</h2></div><button type="button" class="icon-button" id="modal-close" aria-label="关闭">${icon("close")}</button></div>${description ? `<p class="modal-description">${E(description)}</p>` : ""}<div class="modal-fields">${fields}</div><div class="modal-actions"><button type="button" class="secondary" id="modal-cancel">取消</button><button type="submit" class="${danger ? "danger" : ""}">${E(submit)}</button></div></form>`;
+  dialog.innerHTML = `<form id="modal-form" class="modal-sheet"><div class="sheet-handle"></div><div class="modal-head"><div><h2 id="modal-title">${E(title)}</h2></div><button type="button" class="icon-button" id="modal-close" aria-label="关闭">${icon("close")}</button></div>${description ? `<p class="modal-description">${E(description)}</p>` : ""}<div class="modal-fields">${fields}</div><div class="modal-actions"><button type="button" class="secondary" id="modal-cancel">取消</button><button type="submit" ${connectionState === false && !readOnly ? "disabled" : ""} class="${danger ? "danger" : ""}">${E(submit)}</button></div></form>`;
+  dialog.dataset.readOnly = String(readOnly);
+  dialog.querySelectorAll("[data-set-day]").forEach((btn) => {
+    btn.onclick = () => {
+      const input = btn.closest("label")?.querySelector('input[type="date"]');
+      if (input) input.value = btn.dataset.setDay;
+    };
+  });
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result) => {
@@ -134,6 +225,7 @@ function modalForm({
         !(editing && ["new", "approve", "password"].includes(page))
       ) {
         pendingRedraw = false;
+        updateBanner();
         setTimeout(() => {
           if (!dialog.open && !editing) render();
         }, 0);
@@ -149,6 +241,17 @@ function modalForm({
     dialog.querySelector("form").onsubmit = (event) => {
       event.preventDefault();
       const form = event.currentTarget;
+      if (connectionState === false && !readOnly) return;
+      for (const control of form.querySelectorAll("[required]")) {
+        if (control.type !== "checkbox" && !control.value.trim()) {
+          control.setCustomValidity("请填写此项");
+          control.addEventListener(
+            "input",
+            () => control.setCustomValidity(""),
+            { once: true },
+          );
+        }
+      }
       if (!form.reportValidity()) return;
       const result = {};
       for (const control of form.elements) {
@@ -156,25 +259,17 @@ function modalForm({
         result[control.name] =
           control.type === "checkbox" ? control.checked : control.value.trim();
       }
-      if (
-        [...form.querySelectorAll("[required]")].some(
-          (control) => control.type !== "checkbox" && !control.value.trim(),
-        )
-      ) {
-        toast("请填写必填项");
-        return;
-      }
       finish(result);
     };
     dialog.showModal();
   });
 }
-function confirmDialog(title, description, reasonLabel = "") {
+function confirmDialog(title, description, reasonLabel = "", submit = "确认") {
   return modalForm({
     title,
     description,
     fields: reasonLabel ? field("reason", reasonLabel) : "",
-    submit: "确认",
+    submit,
     danger: true,
   });
 }
@@ -196,9 +291,17 @@ function log(root, kind, action, detail) {
     at: Date.now(),
   };
 }
-async function change(fn) {
+async function change(fn, submitButton) {
   if (busy) throw Error("操作正在提交，请稍候");
+  if (connectionState === false) throw Error("网络已断开，请恢复连接后再提交");
   busy = true;
+  const actor = session;
+  const originalButton = submitButton?.innerHTML;
+  if (submitButton) {
+    submitButton.disabled = true;
+    submitButton.innerHTML =
+      '<span class="submit-spinner" aria-hidden="true"></span>提交中…';
+  }
   let error = "",
     timedOut = false,
     timer;
@@ -209,7 +312,8 @@ async function change(fn) {
         if (timedOut) return;
         try {
           root ??= {};
-          if (!activeIn(root)) throw Error("登录已失效，请重新登录");
+          if (session !== actor || !activeIn(root))
+            throw Error("登录已失效，请重新登录");
           fn(root);
           return root;
         } catch (e) {
@@ -252,10 +356,16 @@ async function change(fn) {
     if (!result.committed) throw Error(error || "数据已变化，请刷新重试");
     editing = false;
     state = result.snapshot.val() || {};
+    pendingRedraw = false;
+    updateBanner();
     render();
   } finally {
     clearTimeout(timer);
     busy = false;
+    if (submitButton?.isConnected) {
+      submitButton.innerHTML = originalButton;
+      submitButton.disabled = false;
+    }
   }
 }
 
@@ -268,7 +378,7 @@ function authorize(root, mode, oid) {
     o = oid && root.orders?.[oid];
   if (!u?.active) throw Error("账号已停用");
   if (mode === "approver" && !u.roles?.admin && !u.roles?.approver)
-    throw Error("审批管理员权限已失效");
+    throw Error("审批人权限已失效");
   if (mode === "admin" && !u.roles?.admin) throw Error("系统管理员权限已失效");
   if (mode === "applicant" && (!o || o.applicant !== session.id))
     throw Error("只能操作自己的申请");
@@ -282,7 +392,7 @@ function authorize(root, mode, oid) {
     throw Error("采购角色已失效");
 }
 function handle(p) {
-  Promise.resolve(p).catch((e) => toast(e.message || String(e)));
+  Promise.resolve(p).catch((e) => toast(e.message || String(e), true));
 }
 function saveSession() {
   localStorage.setItem("lab-session", JSON.stringify(session));
@@ -347,7 +457,7 @@ function renderLogin() {
   $("#who").textContent = "";
   $("#nav").innerHTML = "";
   $("#app").innerHTML =
-    `<div class="card"><h2>登录或首次设置口令</h2><p class="muted">选择或输入名单中的姓名。首次使用或重置后，请设置至少 6 位口令并确认。</p><form id="login"><label><span>姓名</span><input name="name" list="names" required><datalist id="names">${users}</datalist></label>${field("password", "口令", "", "true", "password")}<div id="login-confirm" hidden>${field("confirm", "首次设置时确认口令", "", false, "password")}</div><button>继续</button></form></div>`;
+    `<div class="card login-card"><h2>登录课题组系统</h2><p class="muted">输入或选择名单中的姓名。首次使用或口令重置后，请设置至少 6 位口令。</p><form id="login"><label><span>姓名</span><input name="name" list="names" placeholder="选择或输入姓名" required><datalist id="names">${users}</datalist></label>${field("password", "口令", "", true, "password")}<div id="login-confirm" hidden>${field("confirm", "再次输入以确认口令", "", false, "password")}</div><button style="width:100%;margin-top:8px">登录</button></form></div>`;
   const updateConfirmation = () => {
     const name = val("name", $("#login"));
     const match = Object.values(state.users || {}).find(
@@ -362,10 +472,11 @@ function renderLogin() {
     try {
       handle(login());
     } catch (err) {
-      toast(err.message);
+      toast(err.message, true);
     }
   };
 }
+
 const icons = {
   new: '<path d="M12 5v14M5 12h14"/>',
   mine: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
@@ -386,7 +497,7 @@ const icons = {
   close: '<path d="M18 6 6 18M6 6l12 12"/>',
 };
 function icon(name) {
-  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || ""}</svg>`;
+  return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || ""}</svg>`;
 }
 function subHeader(title, right = "") {
   return `<div class="page-heading sub-heading"><div class="sub-heading-left"><button type="button" class="back-button" data-back="more" aria-label="返回">${icon("back")}<span>返回</span></button><h2>${E(title)}</h2></div>${right}</div>`;
@@ -412,13 +523,17 @@ function nav() {
     draftType = "drug";
     page = "new";
     localStorage.removeItem("lab-session");
-    location.hash = "new";
+    window.history.replaceState(null, "", pageHash("new"));
     render();
   };
   $("#nav").innerHTML = primary
     .map(
       ([key, title]) =>
         `<button class="nav-link ${key === page || (key === "more" && moreActive) ? "is-active" : ""}" data-page="${key}" ${key === page ? 'aria-current="page"' : ""}><span class="nav-icon">${icon(key)}${(() => {
+          if (key === "mine")
+            return hasMineUnread()
+              ? '<span class="nav-dot" aria-label="有状态更新"></span>'
+              : "";
           const count =
             key === "approve"
               ? orders().reduce(
@@ -479,30 +594,57 @@ function morePage() {
   };
 }
 
+function collectSuggestions() {
+  const names = new Set(),
+    specs = new Set(),
+    vendors = new Set();
+  for (const o of orders()) {
+    if (o.type !== draftType) continue;
+    for (const x of Object.values(o.items || {})) {
+      if (x.name) names.add(x.name);
+      if (x.spec) specs.add(x.spec);
+      if (x.vendor && x.vendor !== "待定") vendors.add(x.vendor);
+    }
+  }
+  const opts = (set) =>
+    [...set]
+      .slice(0, 40)
+      .map((v) => `<option value="${E(v)}">`)
+      .join("");
+  return `<datalist id="dl-name">${opts(names)}</datalist><datalist id="dl-spec">${opts(specs)}</datalist><datalist id="dl-vendor">${opts(vendors)}</datalist>`;
+}
 function itemInputs(i, item = {}) {
   let drug = draftType === "drug";
-  return `<article class="draft" data-i="${i}"><h3>条目 ${i + 1}</h3>${field("name", drug ? "药品名称" : "测试名称", item.name)}${field("spec", drug ? "规格（如 500 克/瓶）" : "测试要求", item.spec)}${field("quantity", drug ? "数量" : "样品数量", item.quantity)}${field("vendor", drug ? "供应商/购买链接（可填待定）" : "送测机构（可填待定）", item.vendor || "待定")}${field("note", "补充说明", item.note, false)}${draft.length > 1 ? `<button type="button" class="secondary remove" data-i="${i}">移除此项</button>` : ""}</article>`;
+  return `<article class="draft" data-i="${i}"><div class="draft-head"><h3>条目 ${i + 1}</h3>${draft.length > 1 ? `<button type="button" class="ghost btn-sm remove" data-i="${i}">移除</button>` : ""}</div>${field("name", drug ? "药品名称" : "测试名称", item.name, true, "text", 'list="dl-name"')}${field("spec", drug ? "规格（如 500 mL/瓶）" : "测试要求", item.spec, true, "text", 'list="dl-spec"')}${field("quantity", drug ? "数量" : "样品数量", item.quantity)}${field("vendor", drug ? "供应商或购买链接（可填待定）" : "送测机构（可填待定）", item.vendor || "待定", true, "text", 'list="dl-vendor"')}${field("note", "补充说明", item.note, false)}</article>`;
 }
 function draftKey() {
   return session?.id ? `lab-draft:${session.id}` : null;
 }
 function clearDraft() {
   const key = draftKey();
-  if (key) sessionStorage.removeItem(key);
+  if (!key) return;
+  try {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  } catch {}
 }
 function saveDraft(read = true) {
   const key = draftKey();
   if (!key) return;
   if (read && page === "new" && $("#new")) draft = readDraft(true);
   try {
-    sessionStorage.setItem(key, JSON.stringify({ draft, type: draftType }));
+    localStorage.setItem(key, JSON.stringify({ draft, type: draftType }));
   } catch {}
 }
 function loadDraft() {
   draft = [{}];
   draftType = "drug";
   try {
-    const saved = JSON.parse(sessionStorage.getItem(draftKey()) || "null");
+    const saved = JSON.parse(
+      localStorage.getItem(draftKey()) ||
+        sessionStorage.getItem(draftKey()) ||
+        "null",
+    );
     if (
       Array.isArray(saved?.draft) &&
       saved.draft.length &&
@@ -523,13 +665,36 @@ function readDraft(raw = false) {
     ),
   );
 }
+function hasDraftContent() {
+  return draft.some(
+    (d) =>
+      d.name ||
+      d.spec ||
+      d.quantity ||
+      d.note ||
+      (d.vendor && d.vendor !== "待定"),
+  );
+}
 function newPage() {
   $("#app").innerHTML =
-    `<h2>我要申请</h2><div class="segmented" role="group" aria-label="申请类型"><button type="button" data-type="drug" class="${draftType === "drug" ? "is-active" : ""}" aria-pressed="${draftType === "drug"}">药品采购</button><button type="button" data-type="test" class="${draftType === "test" ? "is-active" : ""}" aria-pressed="${draftType === "test"}">送外测试</button></div><form id="new">${draft.map((item, i) => itemInputs(i, item)).join("")}<div class="row"><button type="button" class="secondary" id="add">新增条目</button><button>提交申请</button></div></form>`;
+    `<div class="page-heading"><h2>我要申请</h2><span class="heading-summary">${hasDraftContent() ? "草稿已自动保存" : ""}</span></div><div class="segmented" role="group" aria-label="申请类型"><button type="button" data-type="drug" class="${draftType === "drug" ? "is-active" : ""}" aria-pressed="${draftType === "drug"}">药品采购</button><button type="button" data-type="test" class="${draftType === "test" ? "is-active" : ""}" aria-pressed="${draftType === "test"}">送外测试</button></div>${collectSuggestions()}<form id="new">${draft.map((item, i) => itemInputs(i, item)).join("")}<button type="button" class="btn-dashed" id="add">${icon("new")}<span>新增条目</span></button><div class="sticky-submit"><span class="sticky-submit-info">共 <strong>${draft.length}</strong> 项</span><button type="submit">提交申请</button></div></form>`;
   document.querySelectorAll("[data-type]").forEach((button) => {
-    button.onclick = () => {
+    button.onclick = async () => {
+      const next = button.dataset.type;
+      if (next === draftType) return;
       draft = readDraft(true);
-      draftType = button.dataset.type;
+      if (
+        hasDraftContent() &&
+        !(await modalForm({
+          title: "切换申请类型？",
+          readOnly: true,
+          description: "切换后字段名称会变化，已填内容保留。",
+          submit: "切换",
+        }))
+      )
+        return;
+      draft = readDraft(true);
+      draftType = next;
       saveDraft(false);
       render();
     };
@@ -559,6 +724,8 @@ function newPage() {
       payments: {},
       refunds: {},
     }));
+    const type = draftType;
+    let createdOid = null;
     handle(
       change((root) => {
         root.orders ??= {};
@@ -566,9 +733,10 @@ function newPage() {
         do {
           oid = requestId();
         } while (root.orders[oid]);
+        createdOid = oid;
         root.orders[oid] = {
           id: oid,
-          type: draftType,
+          type,
           applicant: session.id,
           applicantName: session.name,
           createdAt: Date.now(),
@@ -581,7 +749,7 @@ function newPage() {
           "提交申请",
           JSON.stringify({
             单号: oid,
-            类型: draftType === "drug" ? "药品采购" : "送外测试",
+            类型: type === "drug" ? "药品采购" : "送外测试",
             条目: items.map(({ id, name, spec, quantity, vendor, note }) => ({
               条目编号: id,
               名称: name,
@@ -592,16 +760,19 @@ function newPage() {
             })),
           }),
         );
-      }).then(() => {
+      }, e.currentTarget.querySelector('button[type="submit"]')).then(() => {
         draft = [{}];
         clearDraft();
+        recentOrderId = createdOid;
+        mineTab = "ongoing";
         page = "mine";
         goPage("mine");
-        toast("申请已提交");
+        toast(`已提交 ${items.length} 项申请`);
       }),
     );
   };
 }
+
 const statuses = {
   pending: "待审批",
   approved: "待采购",
@@ -615,57 +786,226 @@ function orders() {
     (a, b) => b.createdAt - a.createdAt,
   );
 }
-function itemDetail(x, oid) {
+function itemDetail(x, oid, showTimeline = false, orderCreatedAt = null) {
   const payments = Object.entries(x.payments || {}),
     refunds = Object.entries(x.refunds || {});
   const paid = payments.reduce((sum, [, p]) => sum + p.amount, 0),
     refund = refunds.reduce((sum, [, p]) => sum + p.amount, 0);
+  const net = paid - refund;
   const recordButtons = (kind, key) =>
     oid
-      ? `<span class="record-actions"><button class="secondary" data-act="edit${kind}" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(key)}">修改</button><button class="secondary" data-act="remove${kind}" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(key)}">撤销</button></span>`
+      ? `<span class="record-actions"><button class="ghost" data-act="edit${kind}" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(key)}">修改</button><button class="ghost" data-act="remove${kind}" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(key)}">撤销</button></span>`
       : "";
-  return `<div class="item-heading"><b>${E(x.name)}</b><span class="item-heading-right"><span class="badge status-${E(x.status)}">${statuses[x.status] || E(x.status)}</span>${payments.length ? `<span class="item-amount">¥${money(paid - refund)}</span>` : ""}</span></div><div class="item-details"><div>规格/要求：${E(x.spec)}；数量：${E(x.quantity)}</div><div>供应商/机构：${link(x.vendor)}</div>${x.note ? `<div>说明：${E(x.note)}</div>` : ""}${x.reviewNote ? `<div>驳回原因：${E(x.reviewNote)}</div>` : ""}${x.cancelNote ? `<div>取消原因：${E(x.cancelNote)}</div>` : ""}${x.buyNote ? `<div>采购备注：${E(x.buyNote)}</div>` : ""}${x.attachment ? `<div>附件链接：${link(x.attachment)}</div>` : ""}${refunds.length ? `<div class="muted">已退款 ¥${money(refund)}</div>` : ""}${payments.map(([key, p]) => `<div class="record-line"><span>出账 ${E(p.day)} ¥${money(p.amount)}</span>${recordButtons("payment", key)}</div>`).join("")}${refunds.map(([key, p]) => `<div class="record-line"><span>退款 ${E(p.day)} ¥${money(p.amount)} ${E(p.reason)}</span>${recordButtons("refund", key)}</div>`).join("")}</div>`;
+  const summaryParts = [
+    x.spec && x.quantity
+      ? `${E(x.spec)} × ${E(x.quantity)}`
+      : E(x.spec || x.quantity || ""),
+    x.vendor ? link(x.vendor) : "",
+  ].filter(Boolean);
+  const financeHtml =
+    payments.length || refunds.length
+      ? `<div class="finance-box">${payments
+          .map(
+            ([key, p]) =>
+              `<div class="record-line"><span class="record-meta">出账 ${E(p.day)}</span><span class="record-amt">${fmtMoney(p.amount)}</span>${recordButtons("payment", key)}</div>`,
+          )
+          .join("")}${refunds
+          .map(
+            ([key, p]) =>
+              `<div class="record-line"><span class="record-meta">退款 ${E(p.day)} ${E(p.reason)}</span><span class="record-amt is-refund">${fmtMoney(-p.amount)}</span>${recordButtons("refund", key)}</div>`,
+          )
+          .join("")}${
+          payments.length + refunds.length > 1
+            ? `<div class="finance-total"><span>合计净额</span><span>${fmtMoney(net)}</span></div>`
+            : ""
+        }</div>`
+      : "";
+  const timelineHtml = showTimeline
+    ? (() => {
+        const steps = [];
+        if (orderCreatedAt) steps.push(`提交 ${shortDate(orderCreatedAt)}`);
+        if (x.reviewedAt)
+          steps.push(
+            `${x.status === "rejected" ? "驳回" : "审批"} ${shortDate(x.reviewedAt)}`,
+          );
+        if (x.doneAt) steps.push(`办结 ${shortDate(x.doneAt)}`);
+        return steps.length > 1
+          ? `<div class="timeline">${steps
+              .map(
+                (s) =>
+                  `<span class="tl-step"><span class="tl-dot"></span>${E(s)}</span>`,
+              )
+              .join('<span class="tl-sep">→</span>')}</div>`
+          : "";
+      })()
+    : "";
+  return `<div class="item-heading"><b>${E(x.name)}</b><span class="item-heading-right">${payments.length ? `<span class="item-amount">${fmtMoney(net)}</span>` : ""}<span class="badge status-${E(x.status)}">${statuses[x.status] || E(x.status)}</span></span></div><div class="item-summary">${summaryParts.join(" · ")}</div>${x.note ? `<div class="item-quote">说明：${E(x.note)}</div>` : ""}${x.reviewNote ? `<div class="item-reject-box">驳回理由：${E(x.reviewNote)}</div>` : ""}${x.cancelNote ? `<div class="item-quote">取消原因：${E(x.cancelNote)}</div>` : ""}${x.buyNote ? `<div class="item-quote">采购备注：${E(x.buyNote)}</div>` : ""}${x.attachment ? `<div class="item-quote">附件：${link(x.attachment)}</div>` : ""}${financeHtml}${timelineHtml}`;
 }
 function orderHeader(o) {
+  const items = Object.values(o.items || {});
   const counts = {};
-  Object.values(o.items || {}).forEach(
-    (x) => (counts[x.status] = (counts[x.status] || 0) + 1),
-  );
-  return `<div class="order-heading"><h3>${o.type === "drug" ? "药品采购" : "送外测试"} · ${E(o.applicantName)}</h3><div class="order-status">${Object.entries(
-    counts,
-  )
+  items.forEach((x) => (counts[x.status] = (counts[x.status] || 0) + 1));
+  const summaryText = Object.entries(counts)
+    .map(([s, n]) => `${statuses[s]} ${n}`)
+    .join("，");
+  const segs = items
     .map(
-      ([s, n]) =>
-        `<span class="badge status-${E(s)}">${statuses[s]} ${n} 项</span>`,
+      (x) =>
+        `<span class="progress-seg seg-${E(x.status)}" style="flex:1"></span>`,
     )
-    .join(
-      "",
-    )}</div></div><div class="order-meta">${E(o.id)} · ${date(o.createdAt)}</div>`;
+    .join("");
+  return `<div class="order-heading"><h3>${o.type === "drug" ? "药品采购" : "送外测试"} · ${E(o.applicantName)}</h3><span class="order-rel-time" title="${E(date(o.createdAt))}">${relTime(o.createdAt)}</span></div><div class="order-meta"><button type="button" class="order-id-btn" data-copy-id="${E(o.id)}" title="点击复制单号">${E(o.id)}</button><span>${date(o.createdAt)}</span></div>${
+    items.length
+      ? `<div class="progress-wrap"><div class="progress-bar">${segs}</div><div class="progress-text">共 ${items.length} 项 · ${summaryText}</div></div>`
+      : ""
+  }`;
+}
+
+function mineSeenKey() {
+  return session?.id ? `lab-mine-seen:${session.id}` : null;
+}
+function mineStatusSignature() {
+  if (!session?.id) return "";
+  return orders()
+    .filter((o) => o.applicant === session.id)
+    .map(
+      (o) =>
+        o.id +
+        ":" +
+        Object.values(o.items || {})
+          .map(
+            (x) => `${x.id}=${x.status}:${x.reviewedAt || 0}:${x.doneAt || 0}`,
+          )
+          .sort()
+          .join(","),
+    )
+    .sort()
+    .join("|");
+}
+function markMineSeen() {
+  const key = mineSeenKey();
+  if (!key) return;
+  try {
+    localStorage.setItem(key, mineStatusSignature());
+  } catch {}
+}
+function hasMineUnread() {
+  const key = mineSeenKey();
+  if (!key || page === "mine") return false;
+  const sig = mineStatusSignature();
+  if (!sig) return false;
+  try {
+    const seen = localStorage.getItem(key);
+    if (seen === null) {
+      localStorage.setItem(key, sig);
+      return false;
+    }
+    return seen !== sig;
+  } catch {
+    return false;
+  }
+}
+
+function actionsFor(item, order, view) {
+  if (view === "mine" && order.applicant === session.id) {
+    if (item.status === "pending")
+      return [
+        ["withdraw", "撤回", "danger"],
+        ["edit", "修改", "secondary"],
+      ];
+    if (["rejected", "done", "withdrawn", "cancelled"].includes(item.status))
+      return [
+        ["copy", item.status === "rejected" ? "复制重提" : "再来一单", "ghost"],
+      ];
+    return [];
+  }
+  if (view !== "buy") return [];
+  if (item.status === "done")
+    return [
+      ["buyinfo", "修改采购信息", "ghost"],
+      ["refund", "记录退款", "secondary"],
+    ];
+  if (item.status !== "approved") return [];
+  if (Object.keys(item.payments || {}).length)
+    return [
+      ["buyinfo", "采购信息", "ghost"],
+      ["payment", "再记一笔", "secondary"],
+      ["done", "办结", ""],
+    ];
+  return [
+    ["cancel", "取消采购", "danger"],
+    ["buyinfo", "采购信息", "secondary"],
+    ["payment", "记录出账", ""],
+  ];
+}
+function renderItemActions(item, order, view) {
+  const actions = actionsFor(item, order, view);
+  if (!actions.length) return "";
+  const buttons = (list) =>
+    list
+      .map(
+        ([key, label, style]) =>
+          `<button class="btn-sm ${style}" data-act="${key}" data-o="${E(order.id)}" data-i="${E(item.id)}">${label}</button>`,
+      )
+      .join("");
+  const advance = actions.filter(([, , style]) => style !== "danger");
+  const danger = actions.filter(([, , style]) => style === "danger");
+  return `${advance.length ? `<div class="card-actions">${buttons(advance)}</div>` : ""}${danger.length ? `<div class="card-actions">${buttons(danger)}</div>` : ""}`;
 }
 
 function mine() {
-  let list = orders().filter((o) => o.applicant === session.id);
-  $("#app").innerHTML = `<h2>我的申请</h2>${
-    list.length
-      ? list
-          .map(
-            (o) =>
-              `<article>${orderHeader(o)}${Object.values(o.items || {})
-                .map(
-                  (x) =>
-                    `<div class="item">${itemDetail(x)}${x.status === "pending" ? `<div class="row"><button class="secondary" data-act="edit" data-o="${E(o.id)}" data-i="${E(x.id)}">修改</button><button class="secondary" data-act="withdraw" data-o="${E(o.id)}" data-i="${E(x.id)}">撤回</button></div>` : ""}${["rejected", "done", "withdrawn", "cancelled"].includes(x.status) ? `<button class="secondary" data-act="copy" data-o="${E(o.id)}" data-i="${E(x.id)}">${x.status === "rejected" ? "复制重提" : "再来一单"}</button>` : ""}</div>`,
-                )
-                .join("")}${Object.values(o.extras || {})
-                .map(
-                  (p) =>
-                    `<div class="item">附加费用：${E(p.reason)} ¥${money(p.amount)} ${p.revoked ? "（已撤销）" : ""}</div>`,
-                )
-                .join("")}</article>`,
-          )
-          .join("")
-      : "<p>暂无申请</p>"
-  }`;
+  markMineSeen();
+  const all = orders().filter((o) => o.applicant === session.id);
+  const isOngoing = (o) =>
+    Object.values(o.items || {}).some((x) =>
+      ["pending", "approved"].includes(x.status),
+    );
+  const ongoing = all.filter(isOngoing);
+  const ended = all.filter((o) => !isOngoing(o));
+  const visible = mineTab === "ongoing" ? ongoing : ended;
+  const renderOrder = (o) =>
+    `<article class="${o.id === recentOrderId ? "card-highlight" : ""}">${orderHeader(o)}${Object.values(
+      o.items || {},
+    )
+      .map(
+        (x) =>
+          `<div class="item">${itemDetail(x, null, true, o.createdAt)}${renderItemActions(x, o, "mine")}</div>`,
+      )
+      .join("")}${
+      Object.keys(o.extras || {}).length
+        ? `<div class="finance-box">${Object.values(o.extras || {})
+            .map(
+              (p) =>
+                `<div class="record-line"><span class="record-meta">附加费用：${E(p.reason)} ${p.revoked ? "（已撤销）" : ""}</span><span class="record-amt">${fmtMoney(p.amount)}</span></div>`,
+            )
+            .join("")}</div>`
+        : ""
+    }</article>`;
+  if (recentOrderId) setTimeout(() => (recentOrderId = null), 1600);
+  $("#app").innerHTML =
+    `<h2>我的申请</h2><div class="segmented" role="group" aria-label="申请状态">${[
+      ["ongoing", "进行中", ongoing.length],
+      ["ended", "已结束", ended.length],
+    ]
+      .map(
+        ([key, label, count]) =>
+          `<button type="button" data-mine-tab="${key}" class="${mineTab === key ? "is-active" : ""}" aria-pressed="${mineTab === key}">${label} (${count})</button>`,
+      )
+      .join("")}</div>${
+      visible.length
+        ? visible.map(renderOrder).join("")
+        : `<div class="empty-state"><p>${mineTab === "ongoing" ? "暂无进行中的申请" : "暂无已结束的申请"}</p>${all.length ? "" : '<button data-goto="new">去申请</button>'}</div>`
+    }`;
+  document.querySelectorAll("[data-mine-tab]").forEach((button) => {
+    button.onclick = () => {
+      mineTab = button.dataset.mineTab;
+      mine();
+    };
+  });
+  const gotoBtn = $('[data-goto="new"]');
+  if (gotoBtn) gotoBtn.onclick = () => goPage("new");
 }
+
 function approve() {
   let list = orders().filter((o) =>
     Object.values(o.items || {}).some((x) => x.status === "pending"),
@@ -680,49 +1020,95 @@ function approve() {
     `<div class="page-heading"><h2>审批待办</h2><span class="heading-summary">待审批 ${list.length} 单 · ${pendingItems} 项</span></div>${
       list.length
         ? list
-            .map(
-              (o) =>
-                `<article>${orderHeader(o)}<p class="muted">等待 ${Math.floor((Date.now() - o.createdAt) / 86400000)} 天</p><form class="review" data-o="${E(o.id)}" data-rev="${o.revision}"><button type="button" class="secondary approve-all">全部通过</button>${Object.values(
-                  o.items || {},
+            .map((o) => {
+              const buyers = Object.entries(state.users || {}).filter(
+                ([, u]) =>
+                  u.active &&
+                  u.roles?.[o.type === "drug" ? "drugBuyer" : "testBuyer"],
+              );
+              return `<article>${orderHeader(o)}<form class="review" data-o="${E(o.id)}" data-rev="${E(o.revision)}">${Object.values(
+                o.items || {},
+              )
+                .filter((x) => x.status === "pending")
+                .map(
+                  (x) =>
+                    `<div class="item" data-item="${E(x.id)}">${itemDetail(x)}<select class="sr-select" name="decision" required><option value="">选择审批结果</option><option value="approved">通过</option><option value="rejected">驳回</option></select><div class="decision-group" role="group" aria-label="审批结果"><button type="button" class="decision-btn" data-pick="approved">通过</button><button type="button" class="decision-btn" data-pick="rejected">驳回</button></div><div class="reason-field" hidden>${field("reason", "驳回理由", "", false)}</div></div>`,
                 )
-                  .filter((x) => x.status === "pending")
-                  .map(
-                    (x) =>
-                      `<div class="item" data-item="${E(x.id)}">${itemDetail(x)}<select name="decision" required><option value="">选择审批结果</option><option value="approved">通过</option><option value="rejected">驳回</option></select><div class="reason-field" hidden>${field("reason", "驳回理由（驳回时必填）", "", false)}</div></div>`,
-                  )
-                  .join(
-                    "",
-                  )}<label><span>采购人（有通过条目时选择）</span><select name="buyer"><option value="">请选择</option>${Object.entries(
-                  state.users || {},
+                .join(
+                  "",
+                )}<div class="item"><label style="margin:0"><span>指派采购人（有通过条目时必选）</span><select class="sr-select" name="buyer"><option value="">请选择</option>${buyers
+                .map(
+                  ([i, u]) => `<option value="${E(i)}">${E(u.name)}</option>`,
                 )
-                  .filter(
-                    ([, u]) =>
-                      u.active &&
-                      u.roles?.[o.type === "drug" ? "drugBuyer" : "testBuyer"],
-                  )
-                  .map(
-                    ([i, u]) => `<option value="${E(i)}">${E(u.name)}</option>`,
-                  )
-                  .join(
-                    "",
-                  )}</select></label><button>确认整单审批</button></form></article>`,
-            )
+                .join(
+                  "",
+                )}</select></label><div class="buyer-chips">${buyers.length ? buyers.map(([i, u]) => `<button type="button" class="pill-btn" data-pick-buyer="${E(i)}">${E(u.name)}</button>`).join("") : '<span class="muted">暂无可用采购人，请先在人员管理中分配</span>'}</div></div><div class="card-actions"><button type="button" class="secondary btn-sm approve-all">全部通过</button><span class="spacer"></span><button type="submit" class="submit-review" disabled>确认审批</button></div></form></article>`;
+            })
             .join("")
-        : "<p>暂无待审批申请</p>"
+        : `<div class="empty-state"><p>暂无待审批申请，所有申请都已处理</p></div>`
     }`;
   document.querySelectorAll(".review").forEach((f) => {
-    let select = f.elements.buyer;
-    if (select.options.length === 2) select.selectedIndex = 1;
-    f.querySelectorAll("[data-item]").forEach((el) => {
+    const buyerSelect = f.elements.buyer;
+    const submitBtn = f.querySelector(".submit-review");
+    const itemNodes = [...f.querySelectorAll("[data-item]")];
+    const syncSubmitBtn = () => {
+      const decided = itemNodes.filter((el) =>
+        ["approved", "rejected"].includes(
+          el.querySelector('[name="decision"]')?.value,
+        ),
+      ).length;
+      submitBtn.disabled = decided < itemNodes.length;
+      submitBtn.textContent =
+        decided > 0 ? `确认审批 (${decided})` : "确认审批";
+    };
+    const syncBuyerChips = () => {
+      f.querySelectorAll("[data-pick-buyer]").forEach((btn) => {
+        btn.classList.toggle(
+          "is-active",
+          btn.dataset.pickBuyer === buyerSelect.value,
+        );
+      });
+    };
+    if (buyerSelect.options.length === 2) buyerSelect.selectedIndex = 1;
+    syncBuyerChips();
+    syncSubmitBtn();
+    f.querySelectorAll("[data-pick-buyer]").forEach((btn) => {
+      btn.onclick = () => {
+        buyerSelect.value = btn.dataset.pickBuyer;
+        buyerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+        syncBuyerChips();
+      };
+    });
+    itemNodes.forEach((el) => {
       const dec = el.querySelector('[name="decision"]');
       const box = el.querySelector(".reason-field");
-      const toggle = () => {
-        const isRej = dec.value === "rejected";
+      const syncDecision = () => {
+        const v = dec.value;
+        el.querySelectorAll("[data-pick]").forEach((btn) => {
+          btn.classList.toggle(
+            "is-approved",
+            v === "approved" && btn.dataset.pick === "approved",
+          );
+          btn.classList.toggle(
+            "is-rejected",
+            v === "rejected" && btn.dataset.pick === "rejected",
+          );
+        });
+        const isRej = v === "rejected";
         box.hidden = !isRej;
         if (!isRej) el.querySelector('[name="reason"]').value = "";
+        syncSubmitBtn();
       };
-      dec.addEventListener("change", toggle);
-      dec.addEventListener("input", toggle);
+      dec.addEventListener("change", syncDecision);
+      dec.addEventListener("input", syncDecision);
+      el.querySelectorAll("[data-pick]").forEach((btn) => {
+        btn.onclick = () => {
+          dec.value = btn.dataset.pick;
+          dec.dispatchEvent(new Event("change", { bubbles: true }));
+          if (btn.dataset.pick === "rejected")
+            el.querySelector('[name="reason"]').focus();
+        };
+      });
     });
     f.querySelector(".approve-all").onclick = () => {
       f.querySelectorAll('[name="decision"]').forEach((select) => {
@@ -741,24 +1127,18 @@ function approve() {
         !decisions.length ||
         decisions.some((d) => !["approved", "rejected"].includes(d.status))
       )
-        return toast("请处理所有待审批条目");
+        return toast("请先为所有条目选择通过或驳回", true);
       if (decisions.some((d) => d.status === "rejected" && !d.reason))
-        return toast("驳回须填写理由");
+        return toast("驳回须填写理由", true);
       const hasApproved = decisions.some((d) => d.status === "approved");
       const buyer = hasApproved ? val("buyer", f) : "";
-      if (hasApproved && !buyer) return toast("请选择采购人");
-      const summary =
-        decisions
-          .map(
-            (d) =>
-              `${f.querySelector(`[data-item="${d.id}"] b`).textContent}：${statuses[d.status]}${d.reason ? "（" + d.reason + "）" : ""}`,
-          )
-          .join("\n") +
-        (buyer ? "\n采购人：" + (state.users?.[buyer]?.name || "未知") : "");
+      if (hasApproved && !buyer) return toast("请选择采购人", true);
+      const summary = `<ul class="review-summary">${decisions.map((d, i) => `<li><strong>${d.status === "approved" ? "通过" : "驳回"}</strong> ${E(itemNodes[i].querySelector("b").textContent)}${d.reason ? `<div class="muted">${E(d.reason)}</div>` : ""}</li>`).join("")}</ul>${buyer ? `<p>指派采购人：${E(state.users?.[buyer]?.name || "未知")}</p>` : ""}`;
       if (
         !(await modalForm({
           title: "确认整单审批",
-          description: summary + "\n确认后不可更改。",
+          description: "提交后审批结果不可更改。",
+          fields: summary,
           submit: "确认审批",
         }))
       )
@@ -800,15 +1180,16 @@ function approve() {
               })),
             }),
           );
-        }).then(() => toast("审批完成")),
+        }, submitBtn).then(() => toast("已完成审批")),
       );
     };
   });
 }
+
 function reassignButton(o) {
   return role("approver") &&
     Object.values(o.items || {}).some((x) => x.status === "approved")
-    ? `<button class="secondary" data-act="reassign" data-o="${E(o.id)}">改派采购人</button>`
+    ? `<button class="ghost btn-sm" data-act="reassign" data-o="${E(o.id)}">改派采购人</button>`
     : "";
 }
 function buy() {
@@ -840,32 +1221,34 @@ function buy() {
     ),
   );
   $("#app").innerHTML =
-    `<div class="page-heading"><h2>采购与送测</h2><span class="heading-summary">待处理 ${waiting} 项 · 已完成 ${completed} 项</span></div><div class="segmented" role="group" aria-label="采购状态"><button type="button" data-buy-tab="pending" class="${buyTab === "pending" ? "is-active" : ""}" aria-pressed="${buyTab === "pending"}">待处理</button><button type="button" data-buy-tab="completed" class="${buyTab === "completed" ? "is-active" : ""}" aria-pressed="${buyTab === "completed"}">已完成与已取消</button></div>${
+    `<div class="page-heading"><h2>采购与送测</h2><span class="heading-summary">待处理 ${waiting} · 已完成 ${completed}</span></div><div class="segmented" role="group" aria-label="采购状态"><button type="button" data-buy-tab="pending" class="${buyTab === "pending" ? "is-active" : ""}" aria-pressed="${buyTab === "pending"}">待处理 (${waiting})</button><button type="button" data-buy-tab="completed" class="${buyTab === "completed" ? "is-active" : ""}" aria-pressed="${buyTab === "completed"}">已完成与已取消</button></div>${
       list.length
         ? list
             .map(
               (o) =>
-                `<article>${orderHeader(o)}${reassignButton(o)}${Object.values(
-                  o.items || {},
-                )
+                `<article>${orderHeader(o)}${
+                  reassignButton(o)
+                    ? `<div class="card-actions" style="margin-top:8px">${reassignButton(o)}</div>`
+                    : ""
+                }${Object.values(o.items || {})
                   .filter((x) => visibleStatuses.includes(x.status))
                   .map(
                     (x) =>
-                      `<div class="item">${itemDetail(x, o.id)}${x.status === "approved" ? `<p class="muted">待处理 ${Math.floor((Date.now() - x.reviewedAt) / 86400000)} 天</p><div class="row"><button data-act="payment" data-o="${o.id}" data-i="${x.id}">记录出账</button><button class="secondary" data-act="buyinfo" data-o="${o.id}" data-i="${x.id}">填写采购信息</button><button data-act="done" data-o="${o.id}" data-i="${x.id}">办结</button><button class="danger" data-act="cancel" data-o="${o.id}" data-i="${x.id}">取消采购</button></div>` : x.status === "done" ? `<div class="row"><button class="secondary" data-act="buyinfo" data-o="${o.id}" data-i="${x.id}">修改采购信息</button><button class="secondary" data-act="refund" data-o="${o.id}" data-i="${x.id}">记录退款</button></div>` : ""}</div>`,
-                  )
-                  .join("")}<div class="item"><b>附加费用</b>${Object.entries(
-                  o.extras || {},
-                )
-                  .map(
-                    ([k, p]) =>
-                      `<p>${E(p.day)} ${E(p.reason)} ¥${money(p.amount)} ${p.revoked ? "（已撤销）" : `<button class="secondary" data-act="revoke" data-o="${o.id}" data-i="${k}">撤销</button>`}</p>`,
+                      `<div class="item">${itemDetail(x, o.id)}${renderItemActions(x, o, "buy")}</div>`,
                   )
                   .join(
                     "",
-                  )}<button class="secondary" data-act="extra" data-o="${o.id}">添加附加费用</button></div></article>`,
+                  )}<div class="item"><div class="finance-box"><div class="record-line"><b style="font-size:13px">附加费用</b><button class="ghost btn-sm" data-act="extra" data-o="${E(o.id)}">+ 添加</button></div>${
+                  Object.entries(o.extras || {})
+                    .map(
+                      ([k, p]) =>
+                        `<div class="record-line"><span class="record-meta">${E(p.day)} ${E(p.reason)} ${p.revoked ? "（已撤销）" : ""}</span><span class="record-amt">${fmtMoney(p.amount)}</span>${p.revoked ? "" : `<span class="record-actions"><button class="ghost" data-act="revoke" data-o="${E(o.id)}" data-i="${E(k)}">撤销</button></span>`}</div>`,
+                    )
+                    .join("") || '<div class="muted">暂无附加费用</div>'
+                }</div></div></article>`,
             )
             .join("")
-        : "<p>暂无符合条件的采购单</p>"
+        : `<div class="empty-state"><p>${buyTab === "pending" ? "暂无待处理的采购单" : "暂无已完成或已取消的记录"}</p></div>`
     }`;
   document.querySelectorAll("[data-buy-tab]").forEach(
     (button) =>
@@ -876,6 +1259,7 @@ function buy() {
       }),
   );
 }
+
 function validDay(d) {
   if (
     !/^\d{4}-\d{2}-\d{2}$/.test(d) ||
@@ -885,25 +1269,26 @@ function validDay(d) {
     throw Error("日期格式应为 YYYY-MM-DD");
   return d;
 }
+
 async function action(a, oid, iid, rid) {
   const o = state.orders?.[oid],
     x = o?.items?.[iid];
   if (!o) throw Error("申请不存在");
   if (a === "reassign") {
-    if (!role("approver")) throw Error("审批管理员权限已失效");
+    if (!role("approver")) throw Error("审批人权限已失效");
     const buyerRole = o.type === "drug" ? "drugBuyer" : "testBuyer";
     const candidates = Object.entries(state.users || {}).filter(
       ([, u]) => u.active && u.roles?.[buyerRole],
     );
-    const fields = `<label><span>采购人 *</span><select name="buyer" required><option value="">请选择</option>${candidates.map(([uid, u]) => `<option value="${E(uid)}" ${uid === o.buyer ? "selected" : ""}>${E(u.name)}</option>`).join("")}</select></label>`;
+    const fields = `<label><span>新采购人</span><select name="buyer" required><option value="">请选择</option>${candidates.map(([uid, u]) => `<option value="${E(uid)}" ${uid === o.buyer ? "selected" : ""}>${E(u.name)}</option>`).join("")}</select></label>`;
     const values = await modalForm({
       title: "改派采购人",
       description: "该单全部待处理条目将交由新采购人办理。",
       fields,
+      submit: "确认改派",
     });
-    if (!values) return false;
-    if (values.buyer === o.buyer) return false;
-    return change((root) => {
+    if (!values || values.buyer === o.buyer) return false;
+    await change((root) => {
       authorize(root, "approver");
       const order = root.orders?.[oid];
       if (
@@ -928,6 +1313,8 @@ async function action(a, oid, iid, rid) {
         JSON.stringify({ 单号: oid, 原采购人: previous, 新采购人: next.name }),
       );
     });
+    toast(`已改派给 ${state.users?.[values.buyer]?.name || "新采购人"}`);
+    return false;
   }
   if (a === "copy") {
     draftType = o.type;
@@ -939,17 +1326,18 @@ async function action(a, oid, iid, rid) {
   }
   if (a === "edit") {
     const values = await modalForm({
-      title: "修改申请条目",
+      title: `修改 ${x.name}`,
       fields:
         field("name", "名称", x.name) +
         field("spec", "规格或测试要求", x.spec) +
         field("quantity", "数量", x.quantity) +
         field("vendor", "供应商或机构", x.vendor) +
         field("note", "补充说明", x.note || "", false),
+      submit: "保存修改",
     });
     if (!values) return false;
     const { name, spec, quantity, vendor, note } = values;
-    return change((root) => {
+    await change((root) => {
       authorize(root, "applicant", oid);
       let y = root.orders[oid].items[iid];
       if (y.status !== "pending" || root.orders[oid].revision !== o.revision)
@@ -980,13 +1368,20 @@ async function action(a, oid, iid, rid) {
         }),
       );
     });
+    toast(`已更新 ${name}`);
+    return false;
   }
   if (a === "withdraw") {
     if (
-      !(await confirmDialog("撤回申请", "确定撤回此条目？撤回后将保留记录。"))
+      !(await confirmDialog(
+        `撤回 ${x.name}？`,
+        "撤回后该条目将不再进入审批，记录会保留在历史中。",
+        "",
+        "撤回",
+      ))
     )
       return false;
-    return change((root) => {
+    await change((root) => {
       authorize(root, "applicant", oid);
       let y = root.orders[oid].items[iid];
       if (y.status !== "pending") throw Error("条目已审批，无法撤回");
@@ -999,17 +1394,20 @@ async function action(a, oid, iid, rid) {
         JSON.stringify({ 单号: oid, 条目: y.name, 条目编号: iid }),
       );
     });
+    toast(`已撤回 ${x.name}`);
+    return false;
   }
   if (a === "removepayment" || a === "removerefund") {
     const key = a === "removepayment" ? "payments" : "refunds";
     const result = await confirmDialog(
-      "撤销记录",
-      "撤销后统计将随之调整。",
+      key === "payments" ? "撤销出账记录？" : "撤销退款记录？",
+      "撤销后支出统计将随之调整。",
       "撤销原因",
+      "撤销",
     );
     if (!result) return false;
     const reason = result.reason;
-    return change((root) => {
+    await change((root) => {
       authorize(root, "buyer", oid);
       const item = root.orders[oid].items[iid],
         record = item?.[key]?.[rid];
@@ -1045,6 +1443,8 @@ async function action(a, oid, iid, rid) {
         }),
       );
     });
+    toast(key === "payments" ? "已撤销出账记录" : "已撤销退款记录");
+    return false;
   }
   if (a === "editpayment" || a === "editrefund") {
     const key = a === "editpayment" ? "payments" : "refunds",
@@ -1053,15 +1453,16 @@ async function action(a, oid, iid, rid) {
     const values = await modalForm({
       title: a === "editpayment" ? "修改出账" : "修改退款",
       fields:
-        field("amount", "金额（元）", money(old.amount), true, "number") +
-        field("day", "日期", old.day, true, "date") +
+        moneyField("amount", "金额（元）", money(old.amount)) +
+        dayField("day", "日期", old.day) +
         (a === "editrefund" ? field("reason", "退款原因", old.reason) : ""),
+      submit: "保存修改",
     });
     if (!values) return false;
     const amount = cents(values.amount),
       day = validDay(values.day),
       reason = values.reason || "";
-    return change((root) => {
+    await change((root) => {
       authorize(root, "buyer", oid);
       const order = root.orders[oid],
         item = order?.items?.[iid],
@@ -1101,33 +1502,32 @@ async function action(a, oid, iid, rid) {
         }),
       );
     });
+    toast(a === "editpayment" ? "已更新出账" : "已更新退款");
+    return false;
   }
   if (a === "payment" || a === "refund" || a === "extra") {
     const titles = {
-      payment: "记录出账",
-      refund: "记录退款",
+      payment: `记录出账 · ${x?.name || ""}`,
+      refund: `记录退款 · ${x?.name || ""}`,
       extra: "添加附加费用",
     };
     const values = await modalForm({
       title: titles[a],
       fields:
-        field("amount", "金额（元）", "", true, "number") +
-        field(
-          "day",
-          a === "refund" ? "退款入账日期" : "出账日期",
-          today(),
-          true,
-          "date",
-        ) +
+        moneyField("amount", "金额（元）", "") +
+        dayField("day", a === "refund" ? "退款入账日期" : "出账日期", today()) +
         (a === "payment"
-          ? ""
+          ? `<label class="check-option"><input type="checkbox" name="finishNow"><span>同时办结此条目</span></label>`
           : field("reason", a === "refund" ? "退款原因" : "费用说明")),
+      submit:
+        a === "payment" ? "记录出账" : a === "refund" ? "记录退款" : "添加费用",
     });
     if (!values) return false;
     const amount = cents(values.amount),
       day = validDay(values.day),
-      reason = values.reason || "";
-    return change((root) => {
+      reason = values.reason || "",
+      finishNow = !!values.finishNow;
+    await change((root) => {
       authorize(root, "buyer", oid);
       let order = root.orders[oid],
         item = order.items?.[iid];
@@ -1138,6 +1538,27 @@ async function action(a, oid, iid, rid) {
         if (item.status !== "approved") throw Error("条目状态已变化");
         item.payments ??= {};
         item.payments[id()] = { amount, day };
+        if (finishNow) {
+          item.status = "done";
+          item.doneAt = Date.now();
+        }
+        if (finishNow) {
+          log(
+            root,
+            "business",
+            "办结",
+            JSON.stringify({
+              单号: oid,
+              条目: item.name,
+              出账总额: money(
+                Object.values(item.payments).reduce(
+                  (sum, p) => sum + p.amount,
+                  0,
+                ),
+              ),
+            }),
+          );
+        }
       } else {
         if (item.status !== "done") throw Error("仅已办结条目可记录退款");
         let paid = Object.values(item.payments || {}).reduce(
@@ -1164,15 +1585,43 @@ async function action(a, oid, iid, rid) {
           原因: reason,
         }),
       );
+      if (a === "payment" && finishNow) {
+        log(
+          root,
+          "business",
+          "办结",
+          JSON.stringify({
+            单号: oid,
+            条目: item.name,
+            出账总额: money(
+              Object.values(item.payments || {}).reduce(
+                (sum, p) => sum + p.amount,
+                0,
+              ),
+            ),
+          }),
+        );
+      }
     });
+    toast(
+      a === "payment"
+        ? finishNow
+          ? `已出账并办结 ${x.name}`
+          : `已记录出账 ${fmtMoney(amount)}`
+        : a === "refund"
+          ? `已记录退款 ${fmtMoney(amount)}`
+          : "已添加附加费用",
+    );
+    return false;
   }
   if (a === "buyinfo") {
     const values = await modalForm({
-      title: "采购信息",
+      title: `采购信息 · ${x.name}`,
       fields:
         field("vendor", "实际供应商或送测机构", x.vendor) +
         field("buyNote", "采购备注", x.buyNote || "", false) +
         field("attachment", "附件链接", x.attachment || "", false),
+      submit: "保存信息",
     });
     if (!values) return false;
     const { vendor, buyNote, attachment } = values;
@@ -1181,7 +1630,7 @@ async function action(a, oid, iid, rid) {
       buyNote: x.buyNote || "",
       attachment: x.attachment || "",
     };
-    return change((root) => {
+    await change((root) => {
       authorize(root, "buyer", oid);
       let y = root.orders[oid].items[iid],
         before = {
@@ -1208,17 +1657,19 @@ async function action(a, oid, iid, rid) {
         }),
       );
     });
+    toast(`已更新采购信息`);
+    return false;
   }
   if (a === "done") {
     if (
       !(await modalForm({
-        title: "确认办结",
-        description: "确认款项已全部出账，并办结该条目？",
-        submit: "确认办结",
+        title: `办结 ${x.name}？`,
+        description: "办结后不能再记录新出账，只能记录退款。",
+        submit: "办结",
       }))
     )
       return false;
-    return change((root) => {
+    await change((root) => {
       authorize(root, "buyer", oid);
       let y = root.orders[oid].items[iid];
       if (y.status !== "approved" || !Object.keys(y.payments || {}).length)
@@ -1241,16 +1692,19 @@ async function action(a, oid, iid, rid) {
         }),
       );
     });
+    toast(`已办结 ${x.name}`);
+    return false;
   }
   if (a === "cancel") {
     const result = await confirmDialog(
-      "取消采购",
-      "取消后该条目将保留记录。",
+      `取消采购 ${x.name}？`,
+      "取消后该条目将结束并保留在历史记录中。",
       "取消原因",
+      "取消采购",
     );
     if (!result) return false;
     const reason = result.reason;
-    return change((root) => {
+    await change((root) => {
       authorize(root, "buyer", oid);
       let y = root.orders[oid].items[iid];
       if (y.status !== "approved") throw Error("条目状态已变化");
@@ -1265,16 +1719,19 @@ async function action(a, oid, iid, rid) {
         JSON.stringify({ 单号: oid, 条目: y.name, 原因: reason }),
       );
     });
+    toast(`已取消采购 ${x.name}`);
+    return false;
   }
   if (a === "revoke") {
     const result = await confirmDialog(
-      "撤销附加费用",
+      "撤销附加费用？",
       "撤销后将从原出账月份的统计中移除。",
       "撤销原因",
+      "撤销",
     );
     if (!result) return false;
     const reason = result.reason;
-    return change((root) => {
+    await change((root) => {
       authorize(root, "buyer", oid);
       let p = root.orders[oid].extras[iid];
       if (p.revoked) throw Error("费用已撤销");
@@ -1292,8 +1749,25 @@ async function action(a, oid, iid, rid) {
         }),
       );
     });
+    toast("已撤销附加费用");
+    return false;
   }
 }
+
+function shiftMonth(ym, delta) {
+  if (ym && ym.length === 4) return String(Number(ym) + delta);
+  const base = ym || today().slice(0, 7);
+  const [y, m] = base.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+function formatMonthLabel(ym) {
+  if (!ym) return "全部时间";
+  if (ym.length === 4) return `${ym} 年全年`;
+  const [y, m] = ym.split("-");
+  return `${y} 年 ${Number(m)} 月`;
+}
+
 function stats() {
   let rows = [];
   for (const o of orders().filter(
@@ -1353,11 +1827,8 @@ function stats() {
     person = window.statPerson || "";
   let currentFiltered = [];
   $("#app").innerHTML =
-    `${subHeader("支出统计", '<button class="secondary" id="csv">导出 CSV</button>')}<div class="filter-bar">${field("month", "出账月份", month, false, "month")}<label><span>类型</span><select id="st"><option value="">全部</option><option value="drug" ${type === "drug" ? "selected" : ""}>药品采购</option><option value="test" ${type === "test" ? "selected" : ""}>送外测试</option></select></label><label class="filter-search"><span>申请人</span><input name="person" type="search" value="${E(person)}" placeholder="按申请人筛选"></label></div><p class="download-hint">如微信内无法下载 CSV，请点右上角在浏览器中打开</p><div id="stats-body"></div>`;
+    `${subHeader("支出统计", '<button class="secondary btn-sm" id="csv">导出 CSV</button>')}<div id="stats-body"></div><p class="download-hint">如微信内无法下载 CSV，请点右上角在浏览器中打开</p>`;
   const updateStats = () => {
-    month = val("month");
-    type = $("#st").value;
-    person = val("person");
     window.statMonth = month;
     window.statType = type;
     window.statPerson = person;
@@ -1366,28 +1837,115 @@ function stats() {
         (r) =>
           (!month || r.day.startsWith(month)) &&
           (!type || r.type === type) &&
-          (!person || r.person.includes(person)),
+          (!person || r.person === person),
       )
       .sort((a, b) => b.day.localeCompare(a.day));
-    const group = (key, label) => {
-      const totals = {};
+    const totalOut = currentFiltered
+      .filter((r) => r.amount > 0)
+      .reduce((s, r) => s + r.amount, 0);
+    const totalRef = currentFiltered
+      .filter((r) => r.amount < 0)
+      .reduce((s, r) => s + Math.abs(r.amount), 0);
+    const net = totalOut - totalRef;
+    const renderBars = (keyFn, title, clickable = false) => {
+      const totals = Object.create(null);
       for (const r of currentFiltered) {
-        const k = key(r);
+        const k = keyFn(r);
         totals[k] = (totals[k] || 0) + r.amount;
       }
-      return `<div class="card"><b>${label}</b>${
-        Object.entries(totals)
-          .map(([k, v]) => `<div>${E(k)}：¥${money(v)}</div>`)
-          .join("") || '<div class="muted">暂无数据</div>'
+      const entries = Object.entries(totals).sort((a, b) => b[1] - a[1]);
+      const maxVal = Math.max(1, ...entries.map(([, v]) => Math.abs(v)));
+      return `<div class="card"><h3 style="margin-bottom:10px">${title}${clickable && person ? ` <button type="button" class="ghost btn-sm" id="clear-person">清除：${E(person)}</button>` : ""}</h3>${
+        entries.length
+          ? entries
+              .map(([k, v]) => {
+                const pct = Math.max(
+                  4,
+                  Math.round((Math.abs(v) / maxVal) * 100),
+                );
+                return `<div class="bar-row ${clickable && person === k ? "is-selected" : ""}" ${clickable ? `data-pick-person="${E(k)}"` : ""}><span class="bar-name">${E(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><span class="bar-val">${fmtMoney(v)}</span></div>`;
+              })
+              .join("")
+          : '<div class="muted">暂无数据</div>'
       }</div>`;
     };
+    const byDay = {};
+    for (const r of currentFiltered) {
+      byDay[r.day] ??= [];
+      byDay[r.day].push(r);
+    }
     $("#stats-body").innerHTML =
-      `<div class="summary-bar"><span>净支出 <strong>¥${money(currentFiltered.reduce((sum, r) => sum + r.amount, 0))}</strong></span><span>${currentFiltered.length} 笔记录</span></div><div class="row">${group((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型汇总")}${group((r) => r.person, "按申请人汇总")}</div><h3>收支明细</h3>${currentFiltered.map((r) => `<div class="card">${E(r.day)} · ${E(r.kind)} · ${r.type === "drug" ? "药品" : "送测"} · ${E(r.person)} · ${E(r.name)} <b>¥${money(r.amount)}</b><div class="muted">单号：${E(r.order)} ${E(r.note)}</div></div>`).join("") || '<div class="empty-state">暂无记录</div>'}`;
+      `<div class="card stats-hero"><div class="month-stepper"><button type="button" class="secondary" id="prev-month" aria-label="${month.length === 4 ? "上一年" : "上个月"}">${icon("back")}</button><button type="button" class="ghost month-label" id="pick-month" aria-label="选择月份">${formatMonthLabel(month)}</button><button type="button" class="secondary" id="next-month" aria-label="${month.length === 4 ? "下一年" : "下个月"}">${icon("arrow")}</button></div><div class="chip-group" style="justify-content:center;margin-bottom:10px"><button type="button" class="pill-btn ${month === today().slice(0, 7) ? "is-active" : ""}" data-quick-month="${today().slice(0, 7)}">本月</button><button type="button" class="pill-btn ${month === today().slice(0, 4) ? "is-active" : ""}" data-quick-month="${today().slice(0, 4)}">本年</button><button type="button" class="pill-btn ${month === "" ? "is-active" : ""}" data-quick-month="">全部</button></div><div class="muted">净支出</div><div class="stats-display">${fmtMoney(net)}</div><div class="stats-sub">出账 ${fmtMoney(totalOut)}${totalRef ? ` · 退款 <span class="is-refund">${fmtMoney(-totalRef)}</span>` : ""} · 共 ${currentFiltered.length} 笔</div></div><div class="stats-chips"><div class="chip-group"><button type="button" class="pill-btn ${type === "" ? "is-active" : ""}" data-stat-type="">全部</button><button type="button" class="pill-btn ${type === "drug" ? "is-active" : ""}" data-stat-type="drug">药品采购</button><button type="button" class="pill-btn ${type === "test" ? "is-active" : ""}" data-stat-type="test">送外测试</button></div></div>${renderBars((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型")}${renderBars((r) => r.person, "按申请人（点击可筛选）", true)}${
+        Object.keys(byDay).length
+          ? Object.entries(byDay)
+              .map(([d, items]) => {
+                const sub = items.reduce((s, r) => s + r.amount, 0);
+                return `<div class="date-group-title">${E(d)} · 小计 ${fmtMoney(sub)}</div><div class="card">${items
+                  .map(
+                    (r) =>
+                      `<div class="record-line"><div><div style="font-weight:500">${E(r.name)} <span class="muted">· ${E(r.person)}</span></div><div class="muted">${E(r.kind)} · ${E(r.order)} ${E(r.note)}</div></div><span class="record-amt ${r.amount < 0 ? "is-refund" : ""}">${fmtMoney(r.amount)}</span></div>`,
+                  )
+                  .join("")}</div>`;
+              })
+              .join("")
+          : '<div class="empty-state">当前条件下暂无收支记录</div>'
+      }`;
+    $("#pick-month").onclick = async () => {
+      const [year, selectedMonth] = (month || today()).split("-");
+      const fields =
+        field("year", "年份", year, true, "number", 'max="9999"') +
+        `<label><span>月份</span><select name="month">${Array.from(
+          { length: 12 },
+          (_, i) => {
+            const value = String(i + 1).padStart(2, "0");
+            return `<option value="${value}" ${value === (selectedMonth || today().slice(5, 7)) ? "selected" : ""}>${i + 1} 月</option>`;
+          },
+        ).join("")}</select></label>`;
+      const values = await modalForm({
+        title: "选择月份",
+        fields,
+        submit: "应用",
+        readOnly: true,
+      });
+      if (!values) return;
+      if (!/^\d{4}$/.test(values.year) || +values.year < 1000)
+        return toast("请输入四位年份", true);
+      month = `${values.year}-${values.month}`;
+      updateStats();
+    };
+    $("#prev-month").onclick = () => {
+      month = shiftMonth(month, -1);
+      updateStats();
+    };
+    $("#next-month").onclick = () => {
+      month = shiftMonth(month, 1);
+      updateStats();
+    };
+    document.querySelectorAll("[data-quick-month]").forEach((btn) => {
+      btn.onclick = () => {
+        month = btn.dataset.quickMonth;
+        updateStats();
+      };
+    });
+    document.querySelectorAll("[data-stat-type]").forEach((btn) => {
+      btn.onclick = () => {
+        type = btn.dataset.statType;
+        updateStats();
+      };
+    });
+    document.querySelectorAll("[data-pick-person]").forEach((el) => {
+      el.onclick = () => {
+        person = person === el.dataset.pickPerson ? "" : el.dataset.pickPerson;
+        updateStats();
+      };
+    });
+    const clearBtn = $("#clear-person");
+    if (clearBtn)
+      clearBtn.onclick = () => {
+        person = "";
+        updateStats();
+      };
   };
-  ['[name="month"]', "#st", '[name="person"]'].forEach((selector) => {
-    $(selector).addEventListener("input", updateStats);
-    $(selector).addEventListener("change", updateStats);
-  });
   updateStats();
   $("#csv").onclick = () => {
     const csvRows = [
@@ -1442,6 +2000,7 @@ function download(content, name, type = "application/json") {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
 function history() {
   const list = orders();
   $("#app").innerHTML =
@@ -1480,16 +2039,20 @@ function history() {
       filtered
         .map(
           (o) =>
-            `<article>${orderHeader(o)}<p class="muted">采购人：${E(state.users?.[o.buyer]?.name || "未指派")}</p>${reassignButton(o)}${Object.values(
+            `<article>${orderHeader(o)}<div class="card-actions" style="margin-top:8px;justify-content:space-between"><span class="muted">采购人：${E(state.users?.[o.buyer]?.name || "未指派")}</span>${reassignButton(o)}</div>${Object.values(
               o.items || {},
             )
               .map((x) => `<div class="item">${itemDetail(x)}</div>`)
-              .join("")}${Object.values(o.extras || {})
-              .map(
-                (p) =>
-                  `<div class="item">附加费用：${E(p.reason)} ¥${money(p.amount)} ${p.revoked ? "（已撤销）" : ""}</div>`,
-              )
-              .join("")}</article>`,
+              .join("")}${
+              Object.keys(o.extras || {}).length
+                ? `<div class="finance-box">${Object.values(o.extras || {})
+                    .map(
+                      (p) =>
+                        `<div class="record-line"><span class="record-meta">附加费用：${E(p.reason)} ${p.revoked ? "（已撤销）" : ""}</span><span class="record-amt">${fmtMoney(p.amount)}</span></div>`,
+                    )
+                    .join("")}</div>`
+                : ""
+            }</article>`,
         )
         .join("") || '<div class="empty-state">没有找到符合条件的申请</div>';
   };
@@ -1502,12 +2065,94 @@ function history() {
   });
   update();
 }
+
+function formatLogEntry(x) {
+  const legacyAction = {
+    toggle: "变更启用状态",
+    reset: "重置口令",
+    delete: "删除",
+  };
+  x = { ...x, action: legacyAction[x.action] || x.action };
+  let obj = null;
+  try {
+    obj = JSON.parse(x.detail);
+  } catch {}
+  if (!obj || typeof obj !== "object") {
+    const legacy =
+      typeof x.detail === "string" &&
+      x.detail.match(/^(REQ-\S+) (\S+)(?: (.+))?$/);
+    if (legacy) {
+      const item = state.orders?.[legacy[1]]?.items?.[legacy[2]];
+      return {
+        sentence: `${E(x.actor)} ${E(x.action)}${item ? `「${E(item.name)}」` : ""}${legacy[3] ? `（${E(legacy[3])}）` : ""}`,
+        sub: `${E(legacy[1])} · ${shortDate(x.at)}`,
+        diff: "",
+      };
+    }
+    return {
+      sentence: `${E(x.actor)} ${E(x.action)}：${E(x.detail)}`,
+      sub: date(x.at),
+      diff: "",
+    };
+  }
+  const orderId = obj.单号 || obj.oid || obj.order;
+  const oid = orderId ? `${E(orderId)} · ` : "";
+  let sentence = `${E(x.actor)} ${E(x.action)}`;
+  let diff = "";
+  if (x.action === "提交申请" && Array.isArray(obj.条目)) {
+    const names = obj.条目.map((i) => i.名称 || i.name).filter(Boolean);
+    sentence = `${E(x.actor)} 提交了${E(obj.类型 || "")}「${E(names[0] || "")}」${names.length > 1 ? ` 等 ${names.length} 项` : ""}`;
+  } else if (x.action === "审批申请" && Array.isArray(obj.结果)) {
+    const summary = obj.结果
+      .map(
+        (r) =>
+          `${r.条目 || ""} ${r.结果 || ""}${r.原因 ? `（${r.原因}）` : ""}`,
+      )
+      .join("；");
+    sentence = `${E(x.actor)} 审批了申请（${E(summary)}）${obj.采购人 && obj.采购人 !== "无" ? `，指派给 ${E(obj.采购人)}` : ""}`;
+  } else if (x.action === "改派采购人") {
+    sentence = `${E(x.actor)} 将采购人从 ${E(obj.原采购人)} 改派为 ${E(obj.新采购人)}`;
+  } else if (obj.条目 && (obj.金额 || obj.出账总额)) {
+    sentence = `${E(x.actor)} ${E(x.action)}「${E(obj.条目)}」¥${E(obj.金额 || obj.出账总额)}${obj.原因 ? `（${E(obj.原因)}）` : ""}`;
+  } else if (obj.条目) {
+    sentence = `${E(x.actor)} ${E(x.action)}「${E(obj.条目)}」${obj.原因 ? `（${E(obj.原因)}）` : ""}`;
+  } else if (obj.姓名) {
+    sentence = `${E(x.actor)} ${E(x.action)} · ${E(obj.姓名)}`;
+  } else if (obj.费用) {
+    sentence = `${E(x.actor)} ${E(x.action)}「${E(obj.费用)}」¥${E(obj.金额 || "")}${obj.原因 ? `（${E(obj.原因)}）` : ""}`;
+  }
+  if (obj.修改前 && obj.修改后 && typeof obj.修改前 === "object") {
+    const diffs = [];
+    for (const k of Object.keys(obj.修改后)) {
+      const a = obj.修改前[k],
+        b = obj.修改后[k];
+      if (String(a ?? "") !== String(b ?? "")) {
+        const fmt = (v) =>
+          typeof v === "boolean"
+            ? v
+              ? "开启"
+              : "关闭"
+            : v === "" || v == null
+              ? "空"
+              : v;
+        diffs.push(
+          `<div class="log-diff-row">${E(k)}：${E(fmt(a))} → <span class="log-diff-val">${E(fmt(b))}</span></div>`,
+        );
+      }
+    }
+    if (diffs.length)
+      diff = `<details><summary>查看变更</summary><div class="log-diff">${diffs.join("")}</div></details>`;
+  }
+  return { sentence, sub: `${oid}${shortDate(x.at)}`, diff };
+}
+
 function logs() {
   const list = Object.values(state.logs || {})
     .filter((x) => role("admin") || x.kind === "business")
     .sort((a, b) => b.at - a.at);
   $("#app").innerHTML =
-    `${subHeader("操作日志", role("admin") ? '<button id="clear-logs" class="danger">清除日志</button>' : "")}<div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
+    `${subHeader("操作日志", role("admin") ? '<button id="clear-logs" class="danger btn-sm">清除日志</button>' : "")}<div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
+  let logLimit = 100;
   const update = () => {
     const kind = $("#log-type").value,
       query = $("#log-query").value.trim().toLowerCase();
@@ -1521,27 +2166,57 @@ function logs() {
               .includes(query),
           )),
     );
+    if (!filtered.length) {
+      $("#log-list").innerHTML =
+        '<div class="empty-state">没有找到符合条件的日志</div>';
+      return;
+    }
+    const groups = {};
+    for (const x of filtered.slice(0, logLimit)) {
+      const g = dayGroupLabel(x.at);
+      groups[g] ??= [];
+      groups[g].push(x);
+    }
     $("#log-list").innerHTML =
-      filtered
+      Object.entries(groups)
         .map(
-          (x) =>
-            `<article class="log-card"><div class="log-heading"><strong>${E(x.action)}</strong><span class="badge ${x.kind === "person" ? "status-pending" : "status-approved"}">${x.kind === "person" ? "人员" : "业务"}</span></div><div class="muted">${E(x.actor)} · ${date(x.at)}</div><pre>${E(x.detail)}</pre></article>`,
+          ([g, items]) =>
+            `<div class="date-group-title">${E(g)}</div>${items
+              .map((x) => {
+                const f = formatLogEntry(x);
+                return `<article><div class="log-sentence">${f.sentence}</div><div class="muted" style="margin-top:4px">${f.sub}</div>${f.diff}</article>`;
+              })
+              .join("")}`,
         )
-        .join("") || '<div class="empty-state">没有找到符合条件的日志</div>';
+        .join("") +
+      (filtered.length > logLimit
+        ? '<button class="secondary" id="more-logs">加载更多日志</button>'
+        : "");
+    if ($("#more-logs"))
+      $("#more-logs").onclick = () => {
+        logLimit += 100;
+        update();
+      };
   };
   $("#log-type").value = filterMemory.logs.type || "";
   $("#log-query").value = filterMemory.logs.query || "";
   ["#log-type", "#log-query"].forEach((selector) => {
-    $(selector).addEventListener("input", update);
-    $(selector).addEventListener("change", update);
+    const resetAndUpdate = () => {
+      logLimit = 100;
+      update();
+    };
+    $(selector).addEventListener("input", resetAndUpdate);
+    $(selector).addEventListener("change", resetAndUpdate);
   });
   if (role("admin")) {
     $("#clear-logs").onclick = () =>
       handle(
         (async () => {
           const confirmed = await confirmDialog(
-            "清除全部日志",
+            "清除全部日志？",
             "将清除所有业务和人员日志，筛选条件不影响清除范围。清除操作本身会保留记录。",
+            "",
+            "清除日志",
           );
           if (!confirmed) return;
           await change((root) => {
@@ -1550,7 +2225,7 @@ function logs() {
             root.logs = {};
             log(root, "person", "清除日志", `清除了 ${count} 条日志`);
           });
-          toast("日志已清除，操作已记录");
+          toast("日志已清除");
         })(),
       );
   }
@@ -1558,22 +2233,22 @@ function logs() {
 }
 
 function people() {
-  let list = Object.entries(state.users || {});
+  let list = Object.entries(state.users || {}).sort(
+    ([, a], [, b]) => Number(!!b.active) - Number(!!a.active),
+  );
   $("#app").innerHTML =
-    `${subHeader("人员管理")}<form id="adduser">${field("name", "新增人员姓名")}<button>新增人员</button></form>${list
-      .map(
-        ([uid, u]) =>
-          `<article><b>${E(u.name)}</b> ${u.active ? "" : "（已停用）"}<div class="row"><button class="secondary" data-person="toggle" data-id="${E(uid)}">${u.active ? "停用" : "启用"}</button><button class="secondary" data-person="roles" data-id="${E(uid)}">分配角色</button>${role("admin") && !u.roles?.admin ? `<button class="secondary" data-person="reset" data-id="${E(uid)}">重置口令</button>` : ""}<button class="danger" data-person="delete" data-id="${E(uid)}">删除</button></div><p class="muted">${
-            [
-              ["approver", "审批管理员"],
-              ["drugBuyer", "药品采购人"],
-              ["testBuyer", "送测采购人"],
-            ]
-              .filter(([r]) => u.roles?.[r])
-              .map(([, t]) => t)
-              .join("、") || "成员"
-          }</p></article>`,
-      )
+    `${subHeader("人员管理")}<div class="card"><form id="adduser" class="row" style="align-items:end">${field("name", "新增成员姓名")}<button style="flex:0 0 auto">新增成员</button></form></div>${list
+      .map(([uid, u]) => {
+        const roleTags = [
+          ["approver", "审批人", "status-pending"],
+          ["drugBuyer", "药品采购人", "status-approved"],
+          ["testBuyer", "送测采购人", "status-approved"],
+        ]
+          .filter(([r]) => u.roles?.[r])
+          .map(([, t, cls]) => `<span class="badge ${cls}">${t}</span>`)
+          .join("");
+        return `<article class="person-card ${u.active ? "" : "is-inactive"}"><div class="person-head"><div><b>${E(u.name)}</b> ${u.active ? "" : '<span class="badge status-withdrawn">已停用</span>'}<div class="person-roles">${roleTags || '<span class="badge">成员</span>'}</div></div></div><div class="card-actions"><button class="secondary btn-sm" data-person="roles" data-id="${E(uid)}">分配角色</button><button class="secondary btn-sm" data-person="toggle" data-id="${E(uid)}">${u.active ? "停用" : "启用"}</button>${role("admin") && !u.roles?.admin ? `<button class="secondary btn-sm" data-person="reset" data-id="${E(uid)}">重置口令</button>` : ""}<button class="danger btn-sm" data-person="delete" data-id="${E(uid)}">删除</button></div></article>`;
+      })
       .join("")}`;
   $("#adduser").onsubmit = (e) => {
     e.preventDefault();
@@ -1592,7 +2267,7 @@ function people() {
           roles: {},
         };
         log(root, "person", "新增人员", name);
-      }).then(() => toast("已新增")),
+      }).then(() => toast(`已新增 ${name}`)),
     );
   };
 }
@@ -1601,15 +2276,16 @@ async function personAction(a, uid) {
   if (!u || u.roles?.admin) throw Error("该账号暂不支持修改");
   if (a === "roles") {
     let current = u.roles || {};
-    const checkbox = (name, label) =>
-      `<label class="check-option"><input type="checkbox" name="${name}" ${current[name] ? "checked" : ""}><span>${label}</span></label>`;
+    const sw = (name, label, desc) =>
+      `<label class="switch-option"><div class="switch-meta"><strong>${label}</strong><small>${desc}</small></div><input type="checkbox" name="${name}" ${current[name] ? "checked" : ""}></label>`;
     const values = await modalForm({
       title: `分配角色 · ${u.name}`,
-      description: "成员可以拥有多个角色，权限会叠加。",
+      description: "成员可以同时拥有多个角色，权限叠加生效。",
       fields:
-        checkbox("approver", "审批管理员") +
-        checkbox("drugBuyer", "药品采购人") +
-        checkbox("testBuyer", "送测采购人"),
+        sw("approver", "审批人", "审批申请、改派采购人、查看统计与管理人员") +
+        sw("drugBuyer", "药品采购人", "接收并处理已通过的药品采购单") +
+        sw("testBuyer", "送测采购人", "接收并处理已通过的送外测试单"),
+      submit: "保存角色",
     });
     if (!values) return false;
     const { approver = false, drugBuyer = false, testBuyer = false } = values;
@@ -1617,12 +2293,14 @@ async function personAction(a, uid) {
       uid === session.id &&
       !approver &&
       !(await confirmDialog(
-        "移除自己的审批权限",
+        "移除自己的审批权限？",
         "保存后你将无法再审批或管理人员。",
+        "",
+        "移除权限",
       ))
     )
       return false;
-    return change((root) => {
+    await change((root) => {
       authorize(root, "approver");
       if (!root.users[uid] || root.users[uid].roles?.admin)
         throw Error("该账号暂不支持修改");
@@ -1638,27 +2316,36 @@ async function personAction(a, uid) {
         JSON.stringify({
           姓名: u.name,
           修改前: {
-            审批管理员: !!current.approver,
+            审批人: !!current.approver,
             药品采购人: !!current.drugBuyer,
             送测采购人: !!current.testBuyer,
           },
           修改后: {
-            审批管理员: approver,
+            审批人: approver,
             药品采购人: drugBuyer,
             送测采购人: testBuyer,
           },
         }),
       );
     });
+    toast(`已更新 ${u.name} 的角色`);
+    return false;
   }
   const verb = {
     toggle: u.active ? "停用" : "启用",
     reset: "重置口令",
     delete: "删除",
   }[a];
-  if (!(await confirmDialog(`${verb}人员`, `确认${verb} ${u.name}？`)))
+  if (
+    !(await confirmDialog(
+      `${verb} ${u.name}？`,
+      `确认要${verb}成员 ${u.name} 吗？`,
+      "",
+      verb,
+    ))
+  )
     return false;
-  return change((root) => {
+  await change((root) => {
     authorize(root, "approver");
     let target = root.users[uid];
     if (!target || target.roles?.admin) throw Error("该账号暂不支持修改");
@@ -1684,16 +2371,19 @@ async function personAction(a, uid) {
     }
     log(root, "person", verb, u.name);
   });
+  toast(`已${verb} ${u.name}`);
+  return false;
 }
+
 function password() {
   $("#app").innerHTML =
-    `${subHeader("修改口令")}<div class="card"><form id="pass">${field("old", "当前口令", "", true, "password")}${field("new", "新口令（至少 6 位）", "", true, "password")}${field("confirm", "确认新口令", "", true, "password")}<button>保存</button></form></div>`;
+    `${subHeader("修改口令")}<div class="card"><form id="pass">${field("old", "当前口令", "", true, "password")}${field("new", "新口令（至少 6 位）", "", true, "password")}${field("confirm", "确认新口令", "", true, "password")}<button style="width:100%;margin-top:8px">保存新口令</button></form></div>`;
   $("#pass").onsubmit = (e) => {
     e.preventDefault();
     let old = val("old"),
       next = val("new");
     if (next.length < 6 || next !== val("confirm"))
-      return toast("新口令至少 6 位且两次输入一致");
+      return toast("新口令至少 6 位且两次输入一致", true);
     handle(
       change((root) => {
         let u = root.users[session.id];
@@ -1710,9 +2400,10 @@ function password() {
     );
   };
 }
+
 function backup() {
   $("#app").innerHTML =
-    `${subHeader("备份与恢复")}<div class="card"><h3>数据备份</h3><p class="muted">备份包含全部申请、日志和明文口令，请妥善保管。</p><button id="export">导出完整备份</button><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p></div><div class="card"><h3>从备份恢复</h3><label><span>选择备份 JSON 文件</span><input type="file" id="restore" accept="application/json,.json"></label><button id="restorebtn" class="danger">恢复备份</button></div><div class="card"><h3>测试期一键重置</h3><p class="muted">一键清空所有测试申请单与操作日志（仅你本人可见此入口）。</p><label class="check-option"><input type="checkbox" id="reset-users"><span>同时删除除自己外的其他测试人员</span></label><div class="row" style="margin-top:12px"><button id="resetbtn" class="danger">一键重置数据</button></div></div>`;
+    `${subHeader("备份与恢复")}<div class="card"><h3>数据备份</h3><p class="muted" style="margin:6px 0 12px">备份包含全部申请、日志和明文口令，请妥善保管。</p><button id="export">导出完整备份</button><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p></div><div class="card"><h3>从备份恢复</h3><label><span>选择备份 JSON 文件</span><input type="file" id="restore" accept="application/json,.json"></label><button id="restorebtn" class="danger">恢复备份</button></div><div class="card"><h3>测试期一键重置</h3><p class="muted" style="margin:6px 0 8px">一键清空所有测试申请单与操作日志（仅你本人可见此入口）。</p><label class="check-option"><input type="checkbox" id="reset-users"><span>同时删除除自己外的其他测试人员</span></label><div class="row" style="margin-top:8px"><button id="resetbtn" class="danger">一键重置数据</button></div></div>`;
   $("#export").onclick = () =>
     download(
       JSON.stringify(
@@ -1736,8 +2427,10 @@ function backup() {
           throw Error("备份格式不正确");
         if (
           !(await confirmDialog(
-            "恢复备份",
+            "恢复备份？",
             `备份时间：${data.exportedAt}\n人员 ${Object.keys(data.data.users).length} 人，申请 ${Object.keys(data.data.orders || {}).length} 单。恢复将覆盖当前全部数据。`,
+            "",
+            "下一步",
           ))
         )
           return;
@@ -1757,8 +2450,10 @@ function backup() {
         );
         if (
           !(await confirmDialog(
+            "确认覆盖当前数据？",
+            "请确认恢复前备份已下载并保存。覆盖后无法撤销。",
+            "",
             "确认恢复",
-            "请确认恢复前备份已下载并保存。继续覆盖当前数据？",
           ))
         )
           return;
@@ -1833,13 +2528,14 @@ function backup() {
       })(),
     );
 }
+
 function render() {
   if (loading) return;
   editing = false;
   if (session && !active()) {
     session = null;
     localStorage.removeItem("lab-session");
-    toast("登录已失效，请重新登录");
+    toast("登录已失效，请重新登录", true);
   }
   if (!session) return renderLogin();
   session.roles = user().roles || {};
@@ -1862,7 +2558,8 @@ function render() {
   else if (page === "password") password();
   else {
     page = "new";
-    if (location.hash !== "#new") window.history.replaceState(null, "", "#new");
+    if (location.hash !== pageHash("new"))
+      window.history.replaceState(null, "", pageHash("new"));
     newPage();
   }
 }
@@ -1895,9 +2592,12 @@ function refreshListView() {
 }
 function handleInput(event) {
   if (!event.target.closest("#app")) return;
-  if (page === "new") {
+  if (page === "new" && $("#new")) {
     editing = true;
     saveDraft();
+    $(".page-heading .heading-summary").textContent = hasDraftContent()
+      ? "草稿已自动保存"
+      : "";
   } else if (["approve", "password"].includes(page)) editing = true;
   if (page === "history")
     filterMemory.history = {
@@ -1924,6 +2624,7 @@ document.addEventListener("focusout", (event) => {
       editing = false;
       if (pendingRedraw && !$("#modal").open) {
         pendingRedraw = false;
+        updateBanner();
         if (page === "new") saveDraft();
         render();
       }
@@ -1931,6 +2632,32 @@ document.addEventListener("focusout", (event) => {
   }, 0);
 });
 document.addEventListener("click", (e) => {
+  const refreshBtn = e.target.closest("#update-refresh");
+  if (refreshBtn) {
+    if (page === "new") saveDraft();
+    editing = false;
+    pendingRedraw = false;
+    updateBanner();
+    render();
+    return;
+  }
+  const toastEl = e.target.closest("#toast");
+  if (toastEl) {
+    toastEl.style.display = "none";
+    clearTimeout(toastTimer);
+    return;
+  }
+  const copyBtn = e.target.closest("[data-copy-id]");
+  if (copyBtn) {
+    const text = copyBtn.dataset.copyId;
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => toast(`已复制单号 ${text}`),
+        () => toast(`单号：${text}`),
+      );
+    } else toast(`单号：${text}`);
+    return;
+  }
   let back = e.target.closest("[data-back]");
   if (back) {
     goPage(back.dataset.back);
@@ -1956,7 +2683,7 @@ document.addEventListener("click", (e) => {
 try {
   session = JSON.parse(localStorage.getItem("lab-session") || "null");
   if (session) loadDraft();
-  const initialPage = location.hash.slice(1);
+  const initialPage = parsePageHash();
   if (PAGES.includes(initialPage)) page = initialPage;
   if (
     !window.firebase ||
@@ -1980,7 +2707,8 @@ try {
   } catch {} // The status path may be unavailable in lightweight test environments.
   let timeout = setTimeout(() => {
     if (loading)
-      $("#app").innerHTML = "<p>网络连接较慢，请检查网络或刷新重试。</p>";
+      $("#app").innerHTML =
+        '<div class="empty-state"><p>网络连接较慢，请检查网络或刷新重试</p></div>';
   }, 10000);
   db.ref().on(
     "value",
@@ -1995,9 +2723,11 @@ try {
           $("#modal").open)
       ) {
         pendingRedraw = true;
+        updateBanner();
         nav();
       } else {
         pendingRedraw = false;
+        updateBanner();
         refreshListView();
       }
     },

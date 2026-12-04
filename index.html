@@ -16,9 +16,30 @@
       <nav id="nav"></nav>
     </header>
     <div id="network-warning" role="status" hidden>
-      网络未连接，请检查网络；操作超时后请先核对结果。
+      网络已断开，恢复后自动同步。
     </div>
-    <main id="app"><p>正在连接数据库……</p></main>
+    <div id="update-banner" class="update-banner" role="status" hidden>
+      <span>有新的变更</span>
+      <button type="button" id="update-refresh" class="secondary">刷新</button>
+    </div>
+    <main id="app">
+      <div class="skeleton-list" aria-busy="true" aria-label="正在加载">
+        <div class="skeleton-card">
+          <div class="sk-line sk-w60"></div>
+          <div class="sk-line sk-w40"></div>
+          <div class="sk-line sk-w90"></div>
+        </div>
+        <div class="skeleton-card">
+          <div class="sk-line sk-w50"></div>
+          <div class="sk-line sk-w80"></div>
+          <div class="sk-line sk-w70"></div>
+        </div>
+        <div class="skeleton-card">
+          <div class="sk-line sk-w60"></div>
+          <div class="sk-line sk-w40"></div>
+        </div>
+      </div>
+    </main>
     <div id="toast" role="status" aria-live="polite"></div>
     <dialog id="modal" aria-labelledby="modal-title"></dialog>
     <script src="lib/firebase-app.js"></script>
