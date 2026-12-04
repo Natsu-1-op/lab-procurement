@@ -272,10 +272,30 @@ async function modal(values = {}) {
   nav("logs");
   set("#log-query", "不存在的日志");
   assert.match(w.document.querySelector("#log-list").textContent, /没有找到/);
+  const beforeClear = clone(data);
+  click("#clear-logs");
+  click("#modal-cancel");
+  await tick();
+  assert.equal(JSON.stringify(data), JSON.stringify(beforeClear));
+  click("#clear-logs");
+  await modal();
+  assert.equal(JSON.stringify(data.orders), JSON.stringify(beforeClear.orders));
+  assert.equal(Object.keys(data.logs).length, 1);
+  let clearEntry = Object.values(data.logs)[0];
+  assert.equal(clearEntry.action, "清除日志");
+  assert.equal(clearEntry.actor, "管理员");
+  assert.equal(clearEntry.kind, "person");
+  assert.match(clearEntry.detail, /清除了 \d+ 条日志/);
+  assert.ok(clearEntry.at > 0);
+  click("#clear-logs");
+  await modal();
+  assert.equal(Object.keys(data.logs).length, 1);
+  assert.equal(Object.values(data.logs)[0].detail, "清除了 1 条日志");
   nav("people");
   click('[data-person="roles"][data-id="member"]');
   assert.ok(w.document.querySelector("#modal[open]"));
   w.document.querySelector('#modal [name="drugBuyer"]').checked = true;
+  w.document.querySelector('#modal [name="approver"]').checked = true;
   await modal();
   assert.equal(data.users.member.roles.drugBuyer, true);
   click('[data-person="roles"][data-id="member"]');
@@ -283,6 +303,17 @@ async function modal(values = {}) {
   click("#modal-cancel");
   await tick();
   assert.equal(data.users.member.roles.drugBuyer, true);
+  click("#logout");
+  set("[name=name]", "成员");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("logs");
+  assert.equal(w.document.querySelector("#clear-logs"), null);
+  assert.doesNotMatch(
+    w.document.querySelector("#log-list").textContent,
+    /清除日志/,
+  );
   click("#logout");
   data.users.fresh = {
     name: "新成员",

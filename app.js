@@ -1151,7 +1151,7 @@ function logs() {
     .filter((x) => role("admin") || x.kind === "business")
     .sort((a, b) => b.at - a.at);
   $("#app").innerHTML =
-    `<div class="page-heading"><div><p class="eyebrow">ACTIVITY</p><h2>操作日志</h2><p class="page-subtitle">查看业务处理与变更记录</p></div></div><div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
+    `<div class="page-heading"><div><p class="eyebrow">ACTIVITY</p><h2>操作日志</h2><p class="page-subtitle">查看业务处理与变更记录</p></div>${role("admin") ? '<button id="clear-logs" class="danger">清除日志</button>' : ""}</div><div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
   const update = () => {
     const kind = $("#log-type").value,
       query = $("#log-query").value.trim().toLowerCase();
@@ -1177,6 +1177,25 @@ function logs() {
     $(selector).addEventListener("input", update);
     $(selector).addEventListener("change", update);
   });
+  if (role("admin")) {
+    $("#clear-logs").onclick = () =>
+      handle(
+        (async () => {
+          const confirmed = await confirmDialog(
+            "清除全部日志",
+            "将清除所有业务和人员日志，筛选条件不影响清除范围。清除操作本身会保留记录。",
+          );
+          if (!confirmed) return;
+          await change((root) => {
+            authorize(root, "admin");
+            const count = Object.keys(root.logs || {}).length;
+            root.logs = {};
+            log(root, "person", "清除日志", `清除了 ${count} 条日志`);
+          });
+          toast("日志已清除，操作已记录");
+        })(),
+      );
+  }
   update();
 }
 
