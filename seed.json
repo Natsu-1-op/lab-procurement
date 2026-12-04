@@ -1,1 +1,15 @@
-{"users":{"admin":{"name":"请改成你的姓名","roles":{"admin":true},"password":"","version":1,"active":true}},"orders":{},"logs":{}}
+{
+  "users": {
+    "admin": {
+      "name": "夏菘",
+      "roles": {
+        "admin": true
+      },
+      "password": "",
+      "version": 1,
+      "active": true
+    }
+  },
+  "orders": {},
+  "logs": {}
+}

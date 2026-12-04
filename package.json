@@ -1,0 +1,11 @@
+{
+  "name": "lab-procurement",
+  "private": true,
+  "scripts": {
+    "test": "node tests/smoke.cjs && node tests/flow.cjs"
+  },
+  "devDependencies": {
+    "firebase": "8.10.1",
+    "jsdom": "26.1.0"
+  }
+}
