@@ -682,7 +682,305 @@ async function modal(values = {}) {
   assert.equal(w.document.querySelector("#network-warning").hidden, false);
   connectionCallback(snap(true));
   assert.equal(w.document.querySelector("#network-warning").hidden, true);
-  console.log("草稿、路由、审批、改派、账务、筛选、日志、断网和备份检查通过");
+
+  // --- 记账落操作人快照：改派后统计仍归属原采购人 ---
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const nowDate = new Date();
+  const dayNow = `${nowDate.getFullYear()}-${pad2(nowDate.getMonth() + 1)}-${pad2(nowDate.getDate())}`;
+  data.orders.snap = {
+    id: "snap",
+    type: "drug",
+    applicant: "member",
+    applicantName: "成员",
+    createdAt: Date.now(),
+    revision: 1,
+    buyer: "buyer2",
+    items: {
+      it: {
+        id: "it",
+        name: "归属试剂",
+        spec: "100g",
+        quantity: "1",
+        vendor: "待定",
+        status: "approved",
+        reviewedAt: Date.now(),
+      },
+    },
+  };
+  for (const cb of listeners) cb(snap(data));
+  click("#logout");
+  set("[name=name]", "采购二");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("buy");
+  assert.ok(w.document.querySelector('[data-act="cancel"]'));
+  click('[data-act="payment"]');
+  await modal({ amount: "300", day: dayNow });
+  let snapItem = data.orders.snap.items.it;
+  const snapPayment = Object.values(snapItem.payments)[0];
+  assert.equal(snapPayment.by, "buyer2");
+  assert.equal(snapPayment.byName, "采购二");
+  assert.ok(w.document.querySelector('[data-act="refund"]'));
+  assert.equal(w.document.querySelector('[data-act="cancel"]'), null);
+  click("#logout");
+  set("[name=name]", "管理员");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("history");
+  set("#history-query", "");
+  set("#history-status", "");
+  click('[data-act="reassign"]');
+  await modal({ buyer: "buyer" });
+  assert.equal(data.orders.snap.buyer, "buyer");
+  click("#logout");
+  set("[name=name]", "采购二");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("stats");
+  click('[data-quick-month=""]');
+  assert.match(w.document.querySelector("#app").textContent, /300\.00/);
+  click("#logout");
+  set("[name=name]", "采购");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("stats");
+  assert.doesNotMatch(w.document.querySelector("#app").textContent, /300\.00/);
+
+  // --- approved 已出账可退款，净额为 0 后可取消采购 ---
+  nav("buy");
+  click('[data-act="refund"]');
+  await modal({ amount: "300", day: dayNow, reason: "退货" });
+  snapItem = data.orders.snap.items.it;
+  assert.equal(snapItem.status, "approved");
+  assert.equal(Object.keys(snapItem.refunds).length, 1);
+  assert.equal(Object.values(snapItem.refunds)[0].by, "buyer");
+  assert.equal(Object.values(snapItem.refunds)[0].byName, "采购");
+  assert.equal(w.document.querySelector('[data-act="done"]').textContent, "办结");
+  assert.ok(w.document.querySelector('[data-act="cancel"]'));
+  click('[data-act="cancel"]');
+  await modal({ reason: "退货取消" });
+  assert.equal(data.orders.snap.items.it.status, "cancelled");
+  assert.equal(data.orders.snap.items.it.cancelNote, "退货取消");
+
+  // --- CSV 金额保留两位小数 ---
+  nav("stats");
+  const RealBlob = w.Blob;
+  let csvText = "";
+  w.Blob = function (parts, options) {
+    csvText = String(parts[0]);
+    return new RealBlob(parts, options);
+  };
+  click("#csv");
+  w.Blob = RealBlob;
+  assert.match(csvText, /"-300\.00"/);
+
+  // --- 全部申请按状态筛选只显示匹配条目 ---
+  click("#logout");
+  set("[name=name]", "管理员");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  data.orders.mixed = {
+    id: "mixed",
+    type: "drug",
+    applicant: "member",
+    applicantName: "成员",
+    createdAt: Date.now(),
+    revision: 1,
+    buyer: "buyer",
+    items: {
+      a: {
+        id: "a",
+        name: "已完成条目",
+        spec: "规格",
+        quantity: "1",
+        vendor: "待定",
+        status: "done",
+        reviewedAt: Date.now(),
+        doneAt: Date.now(),
+        payments: { legacy: { amount: 1200, day: dayNow } },
+      },
+      b: {
+        id: "b",
+        name: "驳回条目",
+        spec: "规格",
+        quantity: "1",
+        vendor: "待定",
+        status: "rejected",
+        reviewedAt: Date.now(),
+        reviewNote: "不需要",
+      },
+    },
+  };
+  for (const cb of listeners) cb(snap(data));
+  nav("history");
+  set("#history-query", "");
+  set("#history-status", "");
+  assert.match(w.document.querySelector("#history-list").textContent, /已完成条目/);
+  assert.match(w.document.querySelector("#history-list").textContent, /驳回条目/);
+  set("#history-status", "rejected");
+  assert.match(w.document.querySelector("#history-list").textContent, /驳回条目/);
+  assert.doesNotMatch(
+    w.document.querySelector("#history-list").textContent,
+    /已完成条目/,
+  );
+  set("#history-status", "");
+  assert.match(w.document.querySelector("#history-list").textContent, /已完成条目/);
+
+  // Legacy records without a snapshot fall back to the order buyer, and amounts keep
+  // two decimals (12.00 rather than 12).
+  nav("stats");
+  click('[data-quick-month=""]');
+  let legacyCsv = "";
+  const BlobAgain = w.Blob;
+  w.Blob = function (parts, options) {
+    legacyCsv = String(parts[0]);
+    return new BlobAgain(parts, options);
+  };
+  click("#csv");
+  w.Blob = BlobAgain;
+  assert.match(legacyCsv, /"采购","12\.00"/);
+
+  // --- 代记账：归属仍是该单采购人，`by` 只记操作人，CSV 单列记账人 ---
+  data.orders.ownerTest = {
+    id: "ownerTest",
+    type: "drug",
+    applicant: "member",
+    applicantName: "成员",
+    createdAt: Date.now(),
+    revision: 1,
+    buyer: "buyer",
+    items: {
+      it: {
+        id: "it",
+        name: "代记账条目",
+        spec: "规格",
+        quantity: "1",
+        vendor: "待定",
+        status: "approved",
+        reviewedAt: Date.now(),
+      },
+    },
+  };
+  for (const cb of listeners) cb(snap(data));
+  nav("buy");
+  click('[data-act="payment"]');
+  await modal({ amount: "100", day: dayNow });
+  const ownerRec = Object.values(data.orders.ownerTest.items.it.payments)[0];
+  assert.equal(ownerRec.owner, "buyer");
+  assert.equal(ownerRec.ownerName, "采购");
+  assert.equal(ownerRec.by, "admin");
+  assert.equal(ownerRec.byName, "管理员");
+  click('[data-act="extra"][data-o="ownerTest"]');
+  await modal({ amount: "20", day: dayNow, reason: "运费" });
+  const ownerExtra = Object.values(data.orders.ownerTest.extras)[0];
+  assert.equal(ownerExtra.owner, "buyer");
+  assert.equal(ownerExtra.ownerName, "采购");
+  assert.equal(ownerExtra.by, "admin");
+  nav("stats");
+  click('[data-quick-month=""]');
+  assert.match(w.document.querySelector("#app").textContent, /100\.00/);
+  let ownerCsv = "";
+  const BlobOwner = w.Blob;
+  w.Blob = function (parts, options) {
+    ownerCsv = String(parts[0]);
+    return new BlobOwner(parts, options);
+  };
+  click("#csv");
+  w.Blob = BlobOwner;
+  assert.match(ownerCsv, /"采购","100\.00","管理员"/);
+  click("#logout");
+  set("[name=name]", "采购");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("stats");
+  assert.match(w.document.querySelector("#app").textContent, /100\.00/);
+
+  // --- 已取消条目的账务记录只读：界面不渲染按钮，事务内也拦截 ---
+  nav("buy");
+  click('[data-buy-tab="completed"]');
+  const snapCard = [...w.document.querySelectorAll("#buy-list article")].find((a) =>
+    a.textContent.includes("归属试剂"),
+  );
+  assert.ok(snapCard);
+  for (const act of [
+    "editpayment",
+    "removepayment",
+    "editrefund",
+    "removerefund",
+  ])
+    assert.equal(snapCard.querySelector(`[data-act="${act}"]`), null, act);
+  const cancelledRefund = Object.keys(data.orders.snap.items.it.refunds)[0];
+  const inject = (act) => {
+    const btn = w.document.createElement("button");
+    btn.dataset.act = act;
+    btn.dataset.o = "snap";
+    btn.dataset.i = "it";
+    btn.dataset.record = cancelledRefund;
+    snapCard.appendChild(btn);
+    btn.click();
+  };
+  inject("removerefund");
+  await tick();
+  await modal({ reason: "尝试绕过界面" });
+  await tick();
+  assert.match(
+    w.document.querySelector("#toast").textContent,
+    /已取消条目不可修改账务/,
+  );
+  assert.equal(Object.keys(data.orders.snap.items.it.refunds).length, 1);
+  inject("editrefund");
+  await tick();
+  await modal({ amount: "50" });
+  await tick();
+  assert.equal(
+    Object.values(data.orders.snap.items.it.refunds)[0].amount,
+    30000,
+  );
+  assert.match(
+    w.document.querySelector("#toast").textContent,
+    /已取消条目不可修改账务/,
+  );
+
+  // --- 统计月份与列表筛选不跨用户残留 ---
+  click("#logout");
+  set("[name=name]", "成员");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("stats");
+  click("#pick-month");
+  await modal({ year: "2027", month: "01" });
+  assert.equal(
+    w.document.querySelector(".month-label").textContent,
+    "2027 年 1 月",
+  );
+  nav("history");
+  set("#history-query", "残留关键词");
+  set("#history-status", "rejected");
+  click("#logout");
+  set("[name=name]", "管理员");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("stats");
+  const todayDate = new Date();
+  assert.equal(
+    w.document.querySelector(".month-label").textContent,
+    `${todayDate.getFullYear()} 年 ${todayDate.getMonth() + 1} 月`,
+  );
+  nav("history");
+  assert.equal(w.document.querySelector("#history-query").value, "");
+  assert.equal(w.document.querySelector("#history-status").value, "");
+
+  console.log(
+    "草稿、路由、审批、改派、账务、归属、退货退款、只读防绕过、筛选重置、日志、断网和备份检查通过",
+  );
   w.close();
 })().catch((e) => {
   console.error(e);
