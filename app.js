@@ -82,7 +82,6 @@ function modalForm({
       event.preventDefault();
       finish(null);
     };
-    dialog.onclose = () => finish(null);
     dialog.querySelector("#modal-close").onclick = () => finish(null);
     dialog.querySelector("#modal-cancel").onclick = () => finish(null);
     dialog.querySelector("form").onsubmit = (event) => {
@@ -539,9 +538,9 @@ function approve() {
       }));
       if (decisions.some((d) => d.status === "rejected" && !d.reason))
         return toast("驳回须填写理由");
-      const buyer = val("buyer", f);
-      if (decisions.some((d) => d.status === "approved") && !buyer)
-        return toast("请选择采购人");
+      const hasApproved = decisions.some((d) => d.status === "approved");
+      const buyer = hasApproved ? val("buyer", f) : "";
+      if (hasApproved && !buyer) return toast("请选择采购人");
       const summary =
         decisions
           .map(
@@ -664,6 +663,7 @@ async function action(a, oid, iid, rid) {
     draft = [{ ...x }];
     page = "new";
     render();
+    toast("已复制到申请表单");
     return false;
   }
   if (a === "edit") {
@@ -775,7 +775,8 @@ async function action(a, oid, iid, rid) {
       const order = root.orders[oid],
         item = order?.items?.[iid],
         record = item?.[key]?.[rid];
-      if (!record) throw Error("记录已变化");
+      if (!record || JSON.stringify(record) !== JSON.stringify(old))
+        throw Error("记录已变化，请重新查看后修改");
       const before = { ...record };
       record.amount = amount;
       record.day = day;
@@ -865,14 +866,21 @@ async function action(a, oid, iid, rid) {
     });
     if (!values) return false;
     const { vendor, buyNote, attachment } = values;
+    const original = {
+      vendor: x.vendor,
+      buyNote: x.buyNote || "",
+      attachment: x.attachment || "",
+    };
     return change((root) => {
       authorize(root, "buyer", oid);
       let y = root.orders[oid].items[iid],
         before = {
           vendor: y.vendor,
-          buyNote: y.buyNote,
-          attachment: y.attachment,
+          buyNote: y.buyNote || "",
+          attachment: y.attachment || "",
         };
+      if (JSON.stringify(before) !== JSON.stringify(original))
+        throw Error("采购信息已变化，请重新查看后修改");
       Object.assign(y, { vendor, buyNote, attachment });
       log(
         root,
@@ -1178,7 +1186,7 @@ function people() {
     `<h2>人员管理</h2><form id="adduser">${field("name", "新增人员姓名")}<button>新增人员</button></form>${list
       .map(
         ([uid, u]) =>
-          `<article><b>${E(u.name)}</b> ${u.active ? "" : "（已停用）"} ${u.roles?.admin ? "系统管理员" : ""}<div class="row">${!u.roles?.admin ? `<button class="secondary" data-person="toggle" data-id="${E(uid)}">${u.active ? "停用" : "启用"}</button><button class="secondary" data-person="roles" data-id="${E(uid)}">分配角色</button>${role("admin") ? `<button class="secondary" data-person="reset" data-id="${E(uid)}">重置口令</button>` : ""}<button class="danger" data-person="delete" data-id="${E(uid)}">删除</button>` : ""}</div><p class="muted">${
+          `<article><b>${E(u.name)}</b> ${u.active ? "" : "（已停用）"}<div class="row"><button class="secondary" data-person="toggle" data-id="${E(uid)}">${u.active ? "停用" : "启用"}</button><button class="secondary" data-person="roles" data-id="${E(uid)}">分配角色</button>${role("admin") && !u.roles?.admin ? `<button class="secondary" data-person="reset" data-id="${E(uid)}">重置口令</button>` : ""}<button class="danger" data-person="delete" data-id="${E(uid)}">删除</button></div><p class="muted">${
             [
               ["approver", "审批管理员"],
               ["drugBuyer", "药品采购人"],
@@ -1213,7 +1221,7 @@ function people() {
 }
 async function personAction(a, uid) {
   const u = state.users?.[uid];
-  if (!u || u.roles?.admin) throw Error("不能修改系统管理员");
+  if (!u || u.roles?.admin) throw Error("该账号暂不支持修改");
   if (a === "roles") {
     let current = u.roles || {};
     const checkbox = (name, label) =>
@@ -1239,7 +1247,12 @@ async function personAction(a, uid) {
       return false;
     return change((root) => {
       authorize(root, "approver");
-      if (root.users[uid]?.roles?.admin) throw Error("不能修改系统管理员");
+      if (!root.users[uid] || root.users[uid].roles?.admin)
+        throw Error("该账号暂不支持修改");
+      if (
+        JSON.stringify(root.users[uid].roles || {}) !== JSON.stringify(current)
+      )
+        throw Error("人员角色已变化，请重新查看后修改");
       root.users[uid].roles = { approver, drugBuyer, testBuyer };
       log(
         root,
@@ -1263,8 +1276,9 @@ async function personAction(a, uid) {
   return change((root) => {
     authorize(root, "approver");
     let target = root.users[uid];
-    if (!target || target.roles?.admin) throw Error("不能修改该账号");
+    if (!target || target.roles?.admin) throw Error("该账号暂不支持修改");
     if (a === "toggle") {
+      if (target.active !== u.active) throw Error("账号状态已变化，请重新查看");
       target.active = !target.active;
       target.version++;
     }
@@ -1342,12 +1356,14 @@ function backup() {
           ))
         )
           return;
+        // The comparison must use the exact snapshot downloaded before confirmation.
+        const beforeRestore = JSON.stringify(state);
         download(
           JSON.stringify(
             {
               format: "lab-procurement-v1",
               exportedAt: new Date().toISOString(),
-              data: state,
+              data: JSON.parse(beforeRestore),
             },
             null,
             2,
@@ -1366,7 +1382,6 @@ function backup() {
             .length !== 1
         )
           throw Error("备份必须包含且仅包含一名系统管理员");
-        const beforeRestore = JSON.stringify(state);
         const restored = await db.ref().transaction(
           (root) => {
             if (
@@ -1376,8 +1391,9 @@ function backup() {
             )
               return;
             const restoredData = data.data;
-            for (const u of Object.values(restoredData.users))
-              u.version = (u.version || 0) + 1;
+            for (const [uid, u] of Object.entries(restoredData.users))
+              u.version =
+                Math.max(u.version || 0, root.users?.[uid]?.version || 0) + 1;
             log(
               restoredData,
               "person",

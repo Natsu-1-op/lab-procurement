@@ -179,6 +179,21 @@ async function modal(values = {}) {
   nav("buy");
   click("[data-act=payment]");
   await modal({ amount: "300", day: "2026-12-01" });
+  click("[data-act=editpayment]");
+  let concurrentPayment = Object.values(Object.values(data.orders)[0].items)[0];
+  const paymentKey = Object.keys(concurrentPayment.payments)[0];
+  concurrentPayment.payments[paymentKey].amount = 31000;
+  for (const cb of listeners) cb(snap(data));
+  await modal({ amount: "250", day: "2026-12-01" });
+  assert.equal(
+    Object.values(Object.values(data.orders)[0].items)[0].payments[paymentKey]
+      .amount,
+    31000,
+  );
+  assert.match(w.document.querySelector("#toast").textContent, /记录已变化/);
+  concurrentPayment = Object.values(Object.values(data.orders)[0].items)[0];
+  concurrentPayment.payments[paymentKey].amount = 30000;
+  for (const cb of listeners) cb(snap(data));
   click("[data-act=done]");
   await modal();
   let item = Object.values(Object.values(data.orders)[0].items)[0];
@@ -219,6 +234,32 @@ async function modal(values = {}) {
   set("[name=password]", "secret");
   submit("#login");
   await tick();
+  data.orders.rejectOnly = {
+    id: "rejectOnly",
+    type: "drug",
+    applicant: "member",
+    applicantName: "成员",
+    createdAt: Date.now(),
+    revision: 1,
+    items: {
+      only: {
+        id: "only",
+        name: "仅驳回",
+        spec: "规格",
+        quantity: "1",
+        vendor: "待定",
+        status: "pending",
+      },
+    },
+  };
+  for (const cb of listeners) cb(snap(data));
+  nav("approve");
+  set('[data-item="only"] [name=decision]', "rejected");
+  set('[data-item="only"] [name=reason]', "不需要");
+  submit(".review");
+  await modal();
+  assert.equal(data.orders.rejectOnly.items.only.status, "rejected");
+  assert.equal(data.orders.rejectOnly.buyer, "");
   nav("history");
   set("#history-query", "不存在的项目");
   assert.match(
@@ -263,6 +304,58 @@ async function modal(values = {}) {
     ),
   );
   assert.ok(!JSON.stringify(data.logs).includes("abcdef"));
+
+  // A restore must abort if data changes after the pre-restore backup is downloaded.
+  click("#logout");
+  set("[name=name]", "管理员");
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  const oldBackup = clone(data);
+  oldBackup.users.member.version = 1;
+  data.users.member.version = 8;
+  for (const cb of listeners) cb(snap(data));
+  w.URL.createObjectURL = () => "blob:mock";
+  w.URL.revokeObjectURL = () => {};
+  w.HTMLAnchorElement.prototype.click = () => {};
+  const selectBackup = () => {
+    const input = w.document.querySelector("#restore");
+    Object.defineProperty(input, "files", {
+      configurable: true,
+      value: [
+        {
+          text: async () =>
+            JSON.stringify({
+              format: "lab-procurement-v1",
+              exportedAt: "2026-01-01",
+              data: oldBackup,
+            }),
+        },
+      ],
+    });
+  };
+  nav("backup");
+  selectBackup();
+  click("#restorebtn");
+  await tick();
+  await modal();
+  data.newDuringRestore = { important: true };
+  for (const cb of listeners) cb(snap(data));
+  await modal();
+  assert.equal(data.newDuringRestore.important, true);
+  assert.match(
+    w.document.querySelector("#toast").textContent,
+    /数据可能已变化/,
+  );
+  nav("backup");
+  selectBackup();
+  click("#restorebtn");
+  await tick();
+  await modal();
+  await modal();
+  assert.equal(data.users.member.version, 9);
+  assert.equal(data.newDuringRestore, undefined);
+  assert.ok(Object.values(data.logs).some((l) => l.action === "恢复备份"));
   console.log("申请、审批、指派、出账、办结、退款和金额约束检查通过");
   w.close();
 })().catch((e) => {
