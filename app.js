@@ -69,7 +69,7 @@ function modalForm({
 }) {
   const dialog = $("#modal");
   if (dialog.open) return Promise.resolve(null);
-  dialog.innerHTML = `<form id="modal-form" class="modal-sheet"><div class="sheet-handle"></div><div class="modal-head"><div><p class="eyebrow">课题组工作台</p><h2 id="modal-title">${E(title)}</h2></div><button type="button" class="icon-button" id="modal-close" aria-label="关闭">×</button></div>${description ? `<p class="modal-description">${E(description)}</p>` : ""}<div class="modal-fields">${fields}</div><div class="modal-actions"><button type="button" class="secondary" id="modal-cancel">取消</button><button type="submit" class="${danger ? "danger" : ""}">${E(submit)}</button></div></form>`;
+  dialog.innerHTML = `<form id="modal-form" class="modal-sheet"><div class="sheet-handle"></div><div class="modal-head"><div><h2 id="modal-title">${E(title)}</h2></div><button type="button" class="icon-button" id="modal-close" aria-label="关闭">${icon("close")}</button></div>${description ? `<p class="modal-description">${E(description)}</p>` : ""}<div class="modal-fields">${fields}</div><div class="modal-actions"><button type="button" class="secondary" id="modal-cancel">取消</button><button type="submit" class="${danger ? "danger" : ""}">${E(submit)}</button></div></form>`;
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result) => {
@@ -259,20 +259,41 @@ function renderLogin() {
     }
   };
 }
+const icons = {
+  new: '<path d="M12 5v14M5 12h14"/>',
+  mine: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  approve: '<path d="M5 12l4 4L19 6"/>',
+  buy: '<path d="M4 7h16l-1.5 12h-13zM8 7a4 4 0 0 1 8 0"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  history:
+    '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/>',
+  stats: '<path d="M4 20h16M7 17v-5M12 17V6M17 17V9"/>',
+  logs: '<path d="M5 5h14M5 10h14M5 15h14M5 20h9"/>',
+  people:
+    '<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M17 5a3 3 0 0 1 0 6M17 14a5 5 0 0 1 4 5v1"/>',
+  backup: '<path d="M12 3v12m-4-4 4 4 4-4M4 17v3h16v-3"/>',
+  password:
+    '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/>',
+  arrow: '<path d="m9 5 7 7-7 7"/>',
+  close: '<path d="M18 6 6 18M6 6l12 12"/>',
+};
+function icon(name) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || ""}</svg>`;
+}
 function nav() {
   const canApprove = role("approver");
   const canBuy = role("drugBuyer") || role("testBuyer");
   const primary = [
-    ["new", "申请", "＋"],
-    ["mine", "我的", "▤"],
+    ["new", "申请"],
+    ["mine", "我的"],
   ];
-  if (canApprove) primary.push(["approve", "审批", "✓"]);
-  else if (canBuy) primary.push(["buy", "采购", "◇"]);
-  primary.push(["more", "更多", "•••"]);
+  if (canApprove) primary.push(["approve", "审批"]);
+  else if (canBuy) primary.push(["buy", "采购"]);
+  primary.push(["more", "更多"]);
   const primaryPages = primary.map(([key]) => key);
   const moreActive = !primaryPages.includes(page) || page === "more";
   $("#who").innerHTML =
-    `<span class="user-pill"><span class="user-avatar">${E(session.name.slice(0, 1))}</span><span>${E(session.name)}</span></span><button class="logout-button" id="logout">退出</button>`;
+    `<span class="user-name">${E(session.name)}</span><button class="logout-button" id="logout">退出</button>`;
   $("#logout").onclick = () => {
     session = null;
     draft = [{}];
@@ -283,8 +304,8 @@ function nav() {
   };
   $("#nav").innerHTML = primary
     .map(
-      ([key, title, icon]) =>
-        `<button class="nav-link ${key === page || (key === "more" && moreActive) ? "is-active" : ""}" data-page="${key}" ${key === page ? 'aria-current="page"' : ""}><span class="nav-icon" aria-hidden="true">${icon}</span><span>${title}</span></button>`,
+      ([key, title]) =>
+        `<button class="nav-link ${key === page || (key === "more" && moreActive) ? "is-active" : ""}" data-page="${key}" ${key === page ? 'aria-current="page"' : ""}><span class="nav-icon">${icon(key)}</span><span>${title}</span></button>`,
     )
     .join("");
   $("#nav").onclick = (event) => {
@@ -296,26 +317,24 @@ function nav() {
   };
 }
 function morePage() {
-  const links = [];
+  const business = [],
+    management = [];
   if (role("approver"))
-    links.push(
-      ["approve", "审批待办", "处理待审批申请", "✓"],
-      ["history", "全部申请", "查看申请和处理记录", "▤"],
-    );
+    business.push(["approve", "审批待办"], ["history", "全部申请"]);
   if (role("drugBuyer") || role("testBuyer"))
-    links.push(["buy", "采购与送测", "处理采购待办", "◇"]);
+    business.push(["buy", "采购与送测"]);
   if (role("approver") || role("drugBuyer") || role("testBuyer"))
-    links.push(["stats", "支出统计", "查看月度收支", "◫"]);
+    business.push(["stats", "支出统计"]);
   if (role("approver"))
-    links.push(
-      ["logs", "操作日志", "查看业务操作记录", "≡"],
-      ["people", "人员管理", "管理成员和角色", "♙"],
-    );
-  if (role("admin"))
-    links.push(["backup", "备份与恢复", "导出或恢复数据", "⇩"]);
-  links.push(["password", "修改口令", "更新登录口令", "⚿"]);
+    management.push(["logs", "操作日志"], ["people", "人员管理"]);
+  if (role("admin")) management.push(["backup", "备份与恢复"]);
+  management.push(["password", "修改口令"]);
+  const group = (title, links) =>
+    links.length
+      ? `<section class="workspace-section"><h3>${title}</h3><div class="workspace-list">${links.map(([key, label]) => `<button class="workspace-link" data-workspace="${key}"><span class="workspace-icon">${icon(key)}</span><span>${label}</span><span class="chevron">${icon("arrow")}</span></button>`).join("")}</div></section>`
+      : "";
   $("#app").innerHTML =
-    `<div class="page-heading"><div><p class="eyebrow">WORKSPACE</p><h2>工作台</h2><p class="page-subtitle">常用工具与管理入口</p></div></div><div class="workspace-grid">${links.map(([key, title, description, icon]) => `<button class="workspace-link" data-workspace="${key}"><span class="workspace-icon">${icon}</span><span><strong>${title}</strong><small>${description}</small></span><span class="chevron">›</span></button>`).join("")}</div>`;
+    `<h2>更多</h2>${group("业务办理", business)}${group("管理与账号", management)}`;
   $("#app").onclick = (event) => {
     const key = event.target.closest("[data-workspace]")?.dataset.workspace;
     if (key) {
@@ -342,7 +361,7 @@ function readDraft() {
 }
 function newPage() {
   $("#app").innerHTML =
-    `<h2>我要申请</h2><p class="section-label">申请类型</p><div class="segmented" role="group" aria-label="申请类型"><button type="button" data-type="drug" class="${draftType === "drug" ? "is-active" : ""}" aria-pressed="${draftType === "drug"}">药品采购</button><button type="button" data-type="test" class="${draftType === "test" ? "is-active" : ""}" aria-pressed="${draftType === "test"}">送外测试</button></div><form id="new">${draft.map((item, i) => itemInputs(i, item)).join("")}<div class="row"><button type="button" class="secondary" id="add">新增条目</button><button>提交申请</button></div></form>`;
+    `<h2>我要申请</h2><div class="segmented" role="group" aria-label="申请类型"><button type="button" data-type="drug" class="${draftType === "drug" ? "is-active" : ""}" aria-pressed="${draftType === "drug"}">药品采购</button><button type="button" data-type="test" class="${draftType === "test" ? "is-active" : ""}" aria-pressed="${draftType === "test"}">送外测试</button></div><form id="new">${draft.map((item, i) => itemInputs(i, item)).join("")}<div class="row"><button type="button" class="secondary" id="add">新增条目</button><button>提交申请</button></div></form>`;
   document.querySelectorAll("[data-type]").forEach((button) => {
     button.onclick = () => {
       draft = readDraft();
@@ -429,28 +448,22 @@ function orders() {
   );
 }
 function itemDetail(x, oid) {
-  let paid = Object.values(x.payments || {}).reduce((a, p) => a + p.amount, 0),
-    refund = Object.values(x.refunds || {}).reduce((a, p) => a + p.amount, 0);
-  return `<b>${E(x.name)}</b> <span class="badge status-${E(x.status)}">${statuses[x.status] || E(x.status)}</span><div>规格/要求：${E(x.spec)}；数量：${E(x.quantity)}</div><div>供应商/机构：${link(x.vendor)}</div>${x.note ? `<div>说明：${E(x.note)}</div>` : ""}${x.reviewNote ? `<div>驳回原因：${E(x.reviewNote)}</div>` : ""}${x.cancelNote ? `<div>取消原因：${E(x.cancelNote)}</div>` : ""}${x.buyNote ? `<div>采购备注：${E(x.buyNote)}</div>` : ""}${x.attachment ? `<div>附件链接：${link(x.attachment)}</div>` : ""}<div class="muted">已出账 ¥${money(paid)}；已退款 ¥${money(refund)}</div>${Object.entries(
-    x.payments || {},
-  )
-    .map(
-      ([k, p]) =>
-        `<div class="muted">出账 ${E(p.day)} ¥${money(p.amount)} ${oid ? `<button class="secondary" data-act="editpayment" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(k)}">修改</button> <button class="secondary" data-act="removepayment" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(k)}">撤销</button>` : ""}</div>`,
-    )
-    .join("")}${Object.entries(x.refunds || {})
-    .map(
-      ([k, p]) =>
-        `<div class="muted">退款 ${E(p.day)} ¥${money(p.amount)} ${E(p.reason)} ${oid ? `<button class="secondary" data-act="editrefund" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(k)}">修改</button> <button class="secondary" data-act="removerefund" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(k)}">撤销</button>` : ""}</div>`,
-    )
-    .join("")}`;
+  const payments = Object.entries(x.payments || {}),
+    refunds = Object.entries(x.refunds || {});
+  const paid = payments.reduce((sum, [, p]) => sum + p.amount, 0),
+    refund = refunds.reduce((sum, [, p]) => sum + p.amount, 0);
+  const recordButtons = (kind, key) =>
+    oid
+      ? `<span class="record-actions"><button class="secondary" data-act="edit${kind}" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(key)}">修改</button><button class="secondary" data-act="remove${kind}" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(key)}">撤销</button></span>`
+      : "";
+  return `<div class="item-heading"><b>${E(x.name)}</b><span class="item-heading-right"><span class="badge status-${E(x.status)}">${statuses[x.status] || E(x.status)}</span>${payments.length ? `<span class="item-amount">¥${money(paid)}</span>` : ""}</span></div><div class="item-details"><div>规格/要求：${E(x.spec)}；数量：${E(x.quantity)}</div><div>供应商/机构：${link(x.vendor)}</div>${x.note ? `<div>说明：${E(x.note)}</div>` : ""}${x.reviewNote ? `<div>驳回原因：${E(x.reviewNote)}</div>` : ""}${x.cancelNote ? `<div>取消原因：${E(x.cancelNote)}</div>` : ""}${x.buyNote ? `<div>采购备注：${E(x.buyNote)}</div>` : ""}${x.attachment ? `<div>附件链接：${link(x.attachment)}</div>` : ""}<div>已出账 ¥${money(paid)}；已退款 ¥${money(refund)}</div>${payments.map(([key, p]) => `<div class="record-line"><span>出账 ${E(p.day)} ¥${money(p.amount)}</span>${recordButtons("payment", key)}</div>`).join("")}${refunds.map(([key, p]) => `<div class="record-line"><span>退款 ${E(p.day)} ¥${money(p.amount)} ${E(p.reason)}</span>${recordButtons("refund", key)}</div>`).join("")}</div>`;
 }
 function orderHeader(o) {
-  let counts = {};
+  const counts = {};
   Object.values(o.items || {}).forEach(
     (x) => (counts[x.status] = (counts[x.status] || 0) + 1),
   );
-  return `<h3>${o.type === "drug" ? "药品采购" : "送外测试"} · ${E(o.applicantName)}</h3><div class="muted">${E(o.id)} · ${date(o.createdAt)}</div><div>${Object.entries(
+  return `<div class="order-heading"><h3>${o.type === "drug" ? "药品采购" : "送外测试"} · ${E(o.applicantName)}</h3><div class="order-meta"><span>${E(o.id)}</span><span>${date(o.createdAt)}</span></div></div><div class="order-status">${Object.entries(
     counts,
   )
     .map(
@@ -459,6 +472,7 @@ function orderHeader(o) {
     )
     .join("")}</div>`;
 }
+
 function mine() {
   let list = orders().filter((o) => o.applicant === session.id);
   $("#app").innerHTML = `<h2>我的申请</h2>${
@@ -493,7 +507,7 @@ function approve() {
     0,
   );
   $("#app").innerHTML =
-    `<div class="page-heading"><div><p class="eyebrow">APPROVALS</p><h2>审批待办</h2><p class="page-subtitle">逐项核对，整单提交审批</p></div></div><div class="kpi-grid"><div class="kpi"><span>待审批单据</span><strong>${list.length}<small> 单</small></strong></div><div class="kpi"><span>待审批条目</span><strong>${pendingItems}<small> 项</small></strong></div></div>${
+    `<div class="page-heading"><h2>审批待办</h2><span class="heading-summary">待审批 ${list.length} 单 · ${pendingItems} 项</span></div>${
       list.length
         ? list
             .map(
@@ -617,7 +631,7 @@ function buy() {
     0,
   );
   $("#app").innerHTML =
-    `<div class="page-heading"><div><p class="eyebrow">PROCUREMENT</p><h2>采购与送测</h2><p class="page-subtitle">记录出账并跟进办理进度</p></div></div><div class="kpi-grid"><div class="kpi"><span>待处理条目</span><strong>${waiting}<small> 项</small></strong></div><div class="kpi"><span>已完成条目</span><strong>${completed}<small> 项</small></strong></div></div>${
+    `<div class="page-heading"><h2>采购与送测</h2><span class="heading-summary">待处理 ${waiting} 项 · 已完成 ${completed} 项</span></div>${
       list.length
         ? list
             .map(
@@ -1029,7 +1043,7 @@ function stats() {
     }</div>`;
   };
   $("#app").innerHTML =
-    `<h2>支出统计</h2><div class="row">${field("month", "出账月份", month, true, "month")}<label><span>类型</span><select id="st"><option value="">全部</option><option value="drug" ${type === "drug" ? "selected" : ""}>药品采购</option><option value="test" ${type === "test" ? "selected" : ""}>送外测试</option></select></label>${field("person", "申请人", person, false)}</div><div class="row"><button id="filter">筛选</button><button class="secondary" id="csv">导出 CSV</button></div><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p><div class="kpi-grid"><div class="kpi"><span>本月净支出</span><strong>¥${money(filtered.reduce((sum, r) => sum + r.amount, 0))}</strong></div><div class="kpi"><span>收支记录</span><strong>${filtered.length}<small> 笔</small></strong></div></div><div class="row">${group((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型汇总")}${group((r) => r.person, "按申请人汇总")}</div><h3>收支明细</h3>${filtered.map((r) => `<div class="card">${E(r.day)} · ${E(r.kind)} · ${r.type === "drug" ? "药品" : "送测"} · ${E(r.person)} · ${E(r.name)} <b>¥${money(r.amount)}</b><div class="muted">单号：${E(r.order)} ${E(r.note)}</div></div>`).join("") || "<p>暂无记录</p>"}`;
+    `<h2>支出统计</h2><div class="row">${field("month", "出账月份", month, true, "month")}<label><span>类型</span><select id="st"><option value="">全部</option><option value="drug" ${type === "drug" ? "selected" : ""}>药品采购</option><option value="test" ${type === "test" ? "selected" : ""}>送外测试</option></select></label>${field("person", "申请人", person, false)}</div><div class="row"><button id="filter">筛选</button><button class="secondary" id="csv">导出 CSV</button></div><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p><div class="summary-bar"><span>净支出 <strong>¥${money(filtered.reduce((sum, r) => sum + r.amount, 0))}</strong></span><span>${filtered.length} 笔记录</span></div><div class="row">${group((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型汇总")}${group((r) => r.person, "按申请人汇总")}</div><h3>收支明细</h3>${filtered.map((r) => `<div class="card">${E(r.day)} · ${E(r.kind)} · ${r.type === "drug" ? "药品" : "送测"} · ${E(r.person)} · ${E(r.name)} <b>¥${money(r.amount)}</b><div class="muted">单号：${E(r.order)} ${E(r.note)}</div></div>`).join("") || "<p>暂无记录</p>"}`;
   $("#filter").onclick = () => {
     window.statMonth = val("month");
     window.statType = $("#st").value;
@@ -1092,7 +1106,7 @@ function download(content, name, type = "application/json") {
 function history() {
   const list = orders();
   $("#app").innerHTML =
-    `<div class="page-heading"><div><p class="eyebrow">APPLICATIONS</p><h2>全部申请</h2><p class="page-subtitle">查找申请及处理记录</p></div></div><div class="filter-bar"><label><span>状态</span><select id="history-status"><option value="">全部状态</option>${Object.entries(
+    `<div class="page-heading"><h2>全部申请</h2></div><div class="filter-bar"><label><span>状态</span><select id="history-status"><option value="">全部状态</option>${Object.entries(
       statuses,
     )
       .map(([key, label]) => `<option value="${key}">${label}</option>`)
@@ -1151,7 +1165,7 @@ function logs() {
     .filter((x) => role("admin") || x.kind === "business")
     .sort((a, b) => b.at - a.at);
   $("#app").innerHTML =
-    `<div class="page-heading"><div><p class="eyebrow">ACTIVITY</p><h2>操作日志</h2><p class="page-subtitle">查看业务处理与变更记录</p></div>${role("admin") ? '<button id="clear-logs" class="danger">清除日志</button>' : ""}</div><div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
+    `<div class="page-heading"><div><h2>操作日志</h2></div>${role("admin") ? '<button id="clear-logs" class="danger">清除日志</button>' : ""}</div><div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
   const update = () => {
     const kind = $("#log-type").value,
       query = $("#log-query").value.trim().toLowerCase();
