@@ -30,6 +30,10 @@ let data = {
   logs: {},
 };
 let listeners = [];
+let connectionCallback,
+  suspendTransactions = false,
+  suspendedUpdate,
+  releaseSuspended;
 const clone = (x) => structuredClone(x);
 const get = (path) =>
   path
@@ -41,10 +45,21 @@ const db = {
   ref(path = "") {
     return {
       on(event, cb) {
+        if (path === ".info/connected") {
+          connectionCallback = cb;
+          queueMicrotask(() => cb(snap(true)));
+          return;
+        }
         listeners.push(cb);
         queueMicrotask(() => cb(snap(data)));
       },
       async transaction(update) {
+        if (suspendTransactions) {
+          suspendedUpdate = update;
+          return await new Promise((resolve) => {
+            releaseSuspended = resolve;
+          });
+        }
         let old = clone(path ? get(path) : data),
           next = update(old);
         if (next === undefined)
@@ -62,7 +77,7 @@ const db = {
   },
 };
 const dom = new JSDOM(
-  '<header><div id="who"></div><nav id="nav"></nav></header><main id="app"></main><div id="toast"></div><dialog id="modal"></dialog>',
+  '<header><div id="who"></div><nav id="nav"></nav></header><div id="network-warning" hidden></div><main id="app"></main><div id="toast"></div><dialog id="modal"></dialog>',
   { url: "http://localhost/", runScripts: "outside-only" },
 );
 const w = dom.window;
@@ -121,7 +136,9 @@ async function modal(values = {}) {
 }
 (async () => {
   await tick();
+  assert.equal(w.document.querySelector("#login-confirm").hidden, true);
   set("[name=name]", "成员");
+  assert.equal(w.document.querySelector("#login-confirm").hidden, true);
   set("[name=password]", "secret");
   submit("#login");
   await tick();
@@ -129,6 +146,12 @@ async function modal(values = {}) {
   set(".draft [name=spec]", "500g");
   set(".draft [name=quantity]", "2瓶");
   set(".draft [name=vendor]", "待定");
+  assert.match(w.sessionStorage.getItem("lab-draft:member"), /试剂/);
+  nav("mine");
+  assert.equal(w.location.hash, "#mine");
+  w.location.hash = "#new";
+  w.dispatchEvent(new w.HashChangeEvent("hashchange"));
+  assert.equal(w.document.querySelector(".draft [name=name]").value, "试剂");
   click("#add");
   set(".draft:nth-of-type(2) [name=name]", "试剂二");
   set(".draft:nth-of-type(2) [name=spec]", "100g");
@@ -138,13 +161,54 @@ async function modal(values = {}) {
   await tick();
   let o = Object.values(data.orders)[0];
   assert.match(o.id, /^REQ-\d{8}-[A-Z0-9]{4}$/);
+  assert.equal(w.sessionStorage.getItem("lab-draft:member"), null);
   assert.equal(Object.values(o.items)[0].status, "pending");
   click("#logout");
   set("[name=name]", "管理员");
   set("[name=password]", "secret");
   submit("#login");
   await tick();
+  assert.equal(
+    w.document.querySelector('[data-page="approve"] .nav-badge').textContent,
+    "2",
+  );
+  data.orders.bulk = {
+    id: "bulk",
+    type: "drug",
+    applicant: "member",
+    applicantName: "成员",
+    createdAt: Date.now(),
+    revision: 1,
+    items: Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [
+        String(i),
+        { id: String(i), name: "测试", status: "pending" },
+      ]),
+    ),
+  };
+  for (const cb of listeners) cb(snap(data));
+  assert.equal(
+    w.document.querySelector('[data-page="approve"] .nav-badge').textContent,
+    "99+",
+  );
+  delete data.orders.bulk;
+  for (const cb of listeners) cb(snap(data));
   nav("approve");
+  set("[data-item]:nth-of-type(2) [name=decision]", "rejected");
+  set("[data-item]:nth-of-type(2) [name=reason]", "先前理由");
+  click(".approve-all");
+  assert.equal(
+    w.document.querySelector("[data-item]:nth-of-type(2) [name=reason]").value,
+    "",
+  );
+  assert.ok(
+    [...w.document.querySelectorAll('[name="decision"]')].every(
+      (el) => el.value === "approved",
+    ),
+  );
+  assert.ok(
+    [...w.document.querySelectorAll(".reason-field")].every((el) => el.hidden),
+  );
   set("[data-item]:nth-of-type(1) [name=decision]", "approved");
   set("[data-item]:nth-of-type(2) [name=decision]", "rejected");
   set("[data-item]:nth-of-type(2) [name=reason]", "不需要");
@@ -171,12 +235,55 @@ async function modal(values = {}) {
   assert.equal(o.buyer, "buyer");
   assert.equal(Object.values(o.items)[1].status, "rejected");
   assert.equal(Object.values(o.items)[1].reviewNote, "不需要");
+  data.users.buyer2 = {
+    name: "采购二",
+    roles: { drugBuyer: true },
+    password: "secret",
+    version: 1,
+    active: true,
+  };
+  data.users.wrongBuyer = {
+    name: "送测人员",
+    roles: { testBuyer: true },
+    password: "secret",
+    version: 1,
+    active: true,
+  };
+  for (const cb of listeners) cb(snap(data));
+  nav("history");
+  click('[data-act="reassign"]');
+  assert.equal(
+    w.document.querySelector('#modal [name=buyer] option[value="wrongBuyer"]'),
+    null,
+  );
+  data.orders[o.id].revision++;
+  for (const cb of listeners) cb(snap(data));
+  await modal({ buyer: "buyer2" });
+  assert.equal(data.orders[o.id].buyer, "buyer");
+  assert.match(w.document.querySelector("#toast").textContent, /状态已变化/);
+  click('[data-act="reassign"]');
+  await modal({ buyer: "buyer2" });
+  assert.equal(data.orders[o.id].buyer, "buyer2");
+  assert.equal(data.orders[o.id].revision, o.revision + 1);
+  assert.ok(
+    Object.values(data.logs).some(
+      (l) => l.action === "改派采购人" && l.detail.includes("采购二"),
+    ),
+  );
+  click('[data-act="reassign"]');
+  await modal({ buyer: "buyer" });
+  assert.equal(data.orders[o.id].buyer, "buyer");
   click("#logout");
   set("[name=name]", "采购");
   set("[name=password]", "secret");
   submit("#login");
   await tick();
+  assert.equal(
+    w.document.querySelector('[data-page="buy"] .nav-badge').textContent,
+    "1",
+  );
   nav("buy");
+  assert.equal(w.document.querySelector('[data-act="reassign"]'), null);
   click("[data-act=payment]");
   await modal({ amount: "300", day: "2026-12-01" });
   click("[data-act=editpayment]");
@@ -198,10 +305,38 @@ async function modal(values = {}) {
   await modal();
   let item = Object.values(Object.values(data.orders)[0].items)[0];
   assert.equal(item.status, "done");
+  data.orders[o.id].items.tempPending = {
+    id: "tempPending",
+    name: "待处理样品",
+    spec: "规格",
+    quantity: "1",
+    vendor: "待定",
+    status: "approved",
+    reviewedAt: Date.now(),
+  };
+  for (const cb of listeners) cb(snap(data));
+  assert.match(w.document.querySelector("#app").textContent, /待处理样品/);
+  assert.doesNotMatch(w.document.querySelector("#app").textContent, /试剂二/);
+  click('[data-buy-tab="completed"]');
+  assert.doesNotMatch(
+    w.document.querySelector("#app").textContent,
+    /待处理样品/,
+  );
+  delete data.orders[o.id].items.tempPending;
+  for (const cb of listeners) cb(snap(data));
   click("[data-act=refund]");
   await modal({ amount: "100", day: "2027-01-03", reason: "退货" });
   item = Object.values(Object.values(data.orders)[0].items)[0];
   assert.equal(Object.values(item.refunds)[0].amount, 10000);
+  assert.match(w.document.querySelector(".item-amount").textContent, /200\.00/);
+  assert.ok(
+    Object.values(data.logs).some(
+      (l) =>
+        l.action === "记录退款" &&
+        JSON.parse(l.detail).条目 === "试剂" &&
+        JSON.parse(l.detail).金额 === "100.00",
+    ),
+  );
   click("[data-act=editpayment]");
   await modal({ amount: "50", day: "2026-12-01" });
   item = Object.values(Object.values(data.orders)[0].items)[0];
@@ -269,6 +404,15 @@ async function modal(values = {}) {
   set("#history-query", "试剂二");
   set("#history-status", "rejected");
   assert.match(w.document.querySelector("#history-list").textContent, /试剂二/);
+  data.orders[o.id].items[Object.keys(data.orders[o.id].items)[1]].name =
+    "试剂二更新";
+  for (const cb of listeners) cb(snap(data));
+  assert.equal(w.document.querySelector("#history-query").value, "试剂二");
+  assert.equal(w.document.querySelector("#history-status").value, "rejected");
+  assert.match(
+    w.document.querySelector("#history-list").textContent,
+    /试剂二更新/,
+  );
   nav("logs");
   set("#log-query", "不存在的日志");
   assert.match(w.document.querySelector("#log-list").textContent, /没有找到/);
@@ -292,6 +436,80 @@ async function modal(values = {}) {
   assert.equal(Object.keys(data.logs).length, 1);
   assert.equal(Object.values(data.logs)[0].detail, "清除了 1 条日志");
   nav("people");
+  assert.ok(
+    w.document.querySelector('[data-person="toggle"][data-id="admin"]'),
+  );
+  assert.ok(w.document.querySelector('[data-person="roles"][data-id="admin"]'));
+  assert.ok(
+    w.document.querySelector('[data-person="delete"][data-id="admin"]'),
+  );
+  assert.doesNotMatch(
+    w.document.querySelector("#app").textContent,
+    /系统管理员/,
+  );
+  const nativeTimer = w.setTimeout.bind(w);
+  w.setTimeout = (fn, ms, ...args) =>
+    nativeTimer(fn, ms === 12000 ? 5 : ms, ...args);
+  suspendTransactions = true;
+  set('#adduser [name="name"]', "网络超时测试");
+  submit("#adduser");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.match(
+    w.document.querySelector("#toast").textContent,
+    /网络超时，请检查连接后重试/,
+  );
+  assert.equal(w.document.querySelector("#network-warning").hidden, false);
+  assert.match(
+    w.document.querySelector("#network-warning").textContent,
+    /结果可能已提交/,
+  );
+  assert.equal(suspendedUpdate(clone(data)), undefined);
+  releaseSuspended({ committed: false, snapshot: snap(data) });
+  suspendTransactions = false;
+  submit("#adduser");
+  await tick();
+  assert.ok(Object.values(data.users).some((u) => u.name === "网络超时测试"));
+  w.setTimeout = nativeTimer;
+  click('[data-person="toggle"][data-id="admin"]');
+  await tick();
+  assert.match(
+    w.document.querySelector("#toast").textContent,
+    /该账号暂不支持修改/,
+  );
+  const testUserId = Object.entries(data.users).find(
+    ([, u]) => u.name === "网络超时测试",
+  )[0];
+  click(`[data-person="toggle"][data-id="${testUserId}"]`);
+  await modal();
+  assert.ok(
+    Object.values(data.logs).some(
+      (l) =>
+        l.kind === "person" &&
+        l.action === "停用" &&
+        l.detail === "网络超时测试",
+    ),
+  );
+  click(`[data-person="toggle"][data-id="${testUserId}"]`);
+  await modal();
+  assert.ok(
+    Object.values(data.logs).some(
+      (l) => l.kind === "person" && l.action === "启用",
+    ),
+  );
+  click(`[data-person="reset"][data-id="${testUserId}"]`);
+  await modal();
+  assert.ok(
+    Object.values(data.logs).some(
+      (l) => l.kind === "person" && l.action === "重置口令",
+    ),
+  );
+  click(`[data-person="delete"][data-id="${testUserId}"]`);
+  await modal();
+  assert.ok(
+    Object.values(data.logs).some(
+      (l) => l.kind === "person" && l.action === "删除",
+    ),
+  );
   click('[data-person="roles"][data-id="member"]');
   assert.ok(w.document.querySelector("#modal[open]"));
   w.document.querySelector('#modal [name="drugBuyer"]').checked = true;
@@ -308,6 +526,17 @@ async function modal(values = {}) {
   set("[name=password]", "secret");
   submit("#login");
   await tick();
+  nav("mine");
+  const repeatSelector = `[data-act="copy"][data-o="${o.id}"][data-i="${Object.keys(data.orders[o.id].items)[0]}"]`;
+  assert.ok(w.document.querySelector(repeatSelector));
+  assert.match(
+    w.document.querySelector(repeatSelector).textContent,
+    /再来一单/,
+  );
+  click(repeatSelector);
+  assert.equal(w.location.hash, "#new");
+  assert.equal(w.document.querySelector('.draft [name="name"]').value, "试剂");
+  assert.ok(w.sessionStorage.getItem("lab-draft:member"));
   nav("logs");
   assert.equal(w.document.querySelector("#clear-logs"), null);
   assert.doesNotMatch(
@@ -315,6 +544,7 @@ async function modal(values = {}) {
     /清除日志/,
   );
   click("#logout");
+  assert.equal(w.sessionStorage.getItem("lab-draft:member"), null);
   data.users.fresh = {
     name: "新成员",
     roles: {},
@@ -324,6 +554,7 @@ async function modal(values = {}) {
   };
   for (const cb of listeners) cb(snap(data));
   set("[name=name]", "新成员");
+  assert.equal(w.document.querySelector("#login-confirm").hidden, false);
   set("[name=password]", "abcdef");
   set("[name=confirm]", "abcdef");
   submit("#login");
@@ -366,6 +597,7 @@ async function modal(values = {}) {
     });
   };
   nav("backup");
+  assert.ok(w.document.querySelector("#resetbtn"));
   selectBackup();
   click("#restorebtn");
   await tick();
@@ -387,7 +619,46 @@ async function modal(values = {}) {
   assert.equal(data.users.member.version, 9);
   assert.equal(data.newDuringRestore, undefined);
   assert.ok(Object.values(data.logs).some((l) => l.action === "恢复备份"));
-  console.log("申请、审批、指派、出账、办结、退款和金额约束检查通过");
+  const realTimeout = w.setTimeout,
+    realClear = w.clearTimeout;
+  let timers = new Map(),
+    nextTimer = 0;
+  w.setTimeout = (fn, ms) => {
+    const id = ++nextTimer;
+    timers.set(id, fn);
+    return id;
+  };
+  w.clearTimeout = (id) => timers.delete(id);
+  set("[name=name]", "不存在");
+  submit("#login");
+  const oldToastTimer = nextTimer;
+  set("[name=name]", "管理员");
+  set("[name=password]", "错误口令");
+  submit("#login");
+  assert.equal(timers.has(oldToastTimer), false);
+  assert.equal(
+    w.document.querySelector("#toast").textContent,
+    "姓名或口令不正确",
+  );
+  timers.get(nextTimer)();
+  assert.equal(w.document.querySelector("#toast").style.display, "none");
+  w.setTimeout = realTimeout;
+  w.clearTimeout = realClear;
+  set("[name=password]", "secret");
+  submit("#login");
+  await tick();
+  nav("backup");
+  const usersBeforeReset = Object.keys(data.users).length;
+  click("#resetbtn");
+  await modal({ confirm: "重置" });
+  assert.equal(Object.keys(data.orders).length, 0);
+  assert.equal(Object.keys(data.logs).length, 0);
+  assert.equal(Object.keys(data.users).length, usersBeforeReset);
+  connectionCallback(snap(false));
+  assert.equal(w.document.querySelector("#network-warning").hidden, false);
+  connectionCallback(snap(true));
+  assert.equal(w.document.querySelector("#network-warning").hidden, true);
+  console.log("草稿、路由、审批、改派、账务、筛选、日志、断网和备份检查通过");
   w.close();
 })().catch((e) => {
   console.error(e);

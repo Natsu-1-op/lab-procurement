@@ -51,13 +51,64 @@ let db,
   draft = [{}],
   loading = true,
   editing = false,
-  busy = false;
+  busy = false,
+  toastTimer,
+  connectionState = null,
+  buyTab = "pending",
+  pendingRedraw = false,
+  timeoutUncertain = false,
+  cancelModal = null;
+const PAGES = [
+  "new",
+  "mine",
+  "approve",
+  "buy",
+  "more",
+  "history",
+  "stats",
+  "logs",
+  "people",
+  "backup",
+  "password",
+];
+const filterMemory = { history: {}, logs: {} };
+const uncertainTransactions = new Set();
+function goPage(next) {
+  if (!PAGES.includes(next)) next = "new";
+  if (page === "new" && next !== "new") saveDraft();
+  if (next === "buy" && page !== "buy") buyTab = "pending";
+  page = next;
+  editing = false;
+  pendingRedraw = false;
+  if (location.hash !== `#${next}`) location.hash = next;
+  render();
+}
+window.addEventListener("hashchange", () => {
+  const next = location.hash.slice(1);
+  if (next === page) return;
+  if (cancelModal) cancelModal();
+  if (page === "new") saveDraft();
+  page = PAGES.includes(next) ? next : "new";
+  if (page === "buy") buyTab = "pending";
+  editing = false;
+  pendingRedraw = false;
+  render();
+});
 const role = (r) => !!(session?.roles?.admin || session?.roles?.[r]);
+function updateNetworkWarning() {
+  const warning = $("#network-warning");
+  if (!warning) return;
+  warning.textContent = timeoutUncertain
+    ? "操作超时，结果可能已提交；请先核对后再重试。"
+    : "网络未连接，请检查网络。";
+  warning.hidden = connectionState !== false && !timeoutUncertain;
+}
 function toast(s) {
   const el = $("#toast");
   el.textContent = s;
   el.style.display = "block";
-  setTimeout(() => (el.style.display = "none"), 4000);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.style.display = "none"), 4000);
 }
 // A single dialog is reused for forms and confirmations; closing it never saves.
 function modalForm({
@@ -75,13 +126,24 @@ function modalForm({
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      cancelModal = null;
       if (dialog.open) dialog.close();
       resolve(result);
+      if (
+        pendingRedraw &&
+        !(editing && ["new", "approve", "password"].includes(page))
+      ) {
+        pendingRedraw = false;
+        setTimeout(() => {
+          if (!dialog.open && !editing) render();
+        }, 0);
+      }
     };
     dialog.oncancel = (event) => {
       event.preventDefault();
       finish(null);
     };
+    cancelModal = () => finish(null);
     dialog.querySelector("#modal-close").onclick = () => finish(null);
     dialog.querySelector("#modal-cancel").onclick = () => finish(null);
     dialog.querySelector("form").onsubmit = (event) => {
@@ -137,10 +199,14 @@ function log(root, kind, action, detail) {
 async function change(fn) {
   if (busy) throw Error("操作正在提交，请稍候");
   busy = true;
-  let error = "";
+  let error = "",
+    timedOut = false,
+    timer;
+  const transactionToken = {};
   try {
-    const result = await db.ref().transaction(
+    const transaction = db.ref().transaction(
       (root) => {
+        if (timedOut) return;
         try {
           root ??= {};
           if (!activeIn(root)) throw Error("登录已失效，请重新登录");
@@ -154,11 +220,41 @@ async function change(fn) {
       undefined,
       false,
     );
+    transaction.then(
+      (result) => {
+        if (timedOut) {
+          uncertainTransactions.delete(transactionToken);
+          timeoutUncertain = uncertainTransactions.size > 0;
+          updateNetworkWarning();
+          if (result.committed) toast("先前操作已完成，请核对记录");
+        }
+      },
+      () => {
+        if (timedOut) {
+          uncertainTransactions.delete(transactionToken);
+          timeoutUncertain = uncertainTransactions.size > 0;
+          updateNetworkWarning();
+        }
+      },
+    );
+    const result = await Promise.race([
+      transaction,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          uncertainTransactions.add(transactionToken);
+          timeoutUncertain = true;
+          updateNetworkWarning();
+          reject(Error("网络超时，请检查连接后重试"));
+        }, 12000);
+      }),
+    ]);
     if (!result.committed) throw Error(error || "数据已变化，请刷新重试");
     editing = false;
     state = result.snapshot.val() || {};
     render();
   } finally {
+    clearTimeout(timer);
     busy = false;
   }
 }
@@ -233,12 +329,14 @@ function login() {
           roles: current.roles || {},
         };
         saveSession();
+        loadDraft();
         render();
       });
   }
   if (u.password !== pass) throw Error("姓名或口令不正确");
   session = { id: uid, name: u.name, version: u.version, roles: u.roles || {} };
   saveSession();
+  loadDraft();
   render();
 }
 function renderLogin() {
@@ -249,7 +347,16 @@ function renderLogin() {
   $("#who").textContent = "";
   $("#nav").innerHTML = "";
   $("#app").innerHTML =
-    `<div class="card"><h2>登录或首次设置口令</h2><p class="muted">选择或输入名单中的姓名。首次使用或重置后，请设置至少 6 位口令并确认。</p><form id="login"><label><span>姓名</span><input name="name" list="names" required><datalist id="names">${users}</datalist></label>${field("password", "口令", "", "true", "password")}${field("confirm", "首次设置时确认口令", "", false, "password")}<button>继续</button></form></div>`;
+    `<div class="card"><h2>登录或首次设置口令</h2><p class="muted">选择或输入名单中的姓名。首次使用或重置后，请设置至少 6 位口令并确认。</p><form id="login"><label><span>姓名</span><input name="name" list="names" required><datalist id="names">${users}</datalist></label>${field("password", "口令", "", "true", "password")}<div id="login-confirm" hidden>${field("confirm", "首次设置时确认口令", "", false, "password")}</div><button>继续</button></form></div>`;
+  const updateConfirmation = () => {
+    const name = val("name", $("#login"));
+    const match = Object.values(state.users || {}).find(
+      (u) => u.active && u.name === name,
+    );
+    $("#login-confirm").hidden = !(match && !match.password);
+  };
+  $("#login [name=name]").addEventListener("input", updateConfirmation);
+  $("#login [name=name]").addEventListener("change", updateConfirmation);
   $("#login").onsubmit = (e) => {
     e.preventDefault();
     try {
@@ -275,10 +382,14 @@ const icons = {
   password:
     '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/>',
   arrow: '<path d="m9 5 7 7-7 7"/>',
+  back: '<path d="m15 5-7 7 7 7"/>',
   close: '<path d="M18 6 6 18M6 6l12 12"/>',
 };
 function icon(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || ""}</svg>`;
+}
+function subHeader(title, right = "") {
+  return `<div class="page-heading sub-heading"><div class="sub-heading-left"><button type="button" class="back-button" data-back="more" aria-label="返回">${icon("back")}<span>返回</span></button><h2>${E(title)}</h2></div>${right}</div>`;
 }
 function nav() {
   const canApprove = role("approver");
@@ -288,43 +399,67 @@ function nav() {
     ["mine", "我的"],
   ];
   if (canApprove) primary.push(["approve", "审批"]);
-  else if (canBuy) primary.push(["buy", "采购"]);
+  if (canBuy) primary.push(["buy", "采购"]);
   primary.push(["more", "更多"]);
   const primaryPages = primary.map(([key]) => key);
   const moreActive = !primaryPages.includes(page) || page === "more";
   $("#who").innerHTML =
     `<span class="user-name">${E(session.name)}</span><button class="logout-button" id="logout">退出</button>`;
   $("#logout").onclick = () => {
+    clearDraft();
     session = null;
     draft = [{}];
     draftType = "drug";
     page = "new";
     localStorage.removeItem("lab-session");
+    location.hash = "new";
     render();
   };
   $("#nav").innerHTML = primary
     .map(
       ([key, title]) =>
-        `<button class="nav-link ${key === page || (key === "more" && moreActive) ? "is-active" : ""}" data-page="${key}" ${key === page ? 'aria-current="page"' : ""}><span class="nav-icon">${icon(key)}</span><span>${title}</span></button>`,
+        `<button class="nav-link ${key === page || (key === "more" && moreActive) ? "is-active" : ""}" data-page="${key}" ${key === page ? 'aria-current="page"' : ""}><span class="nav-icon">${icon(key)}${(() => {
+          const count =
+            key === "approve"
+              ? orders().reduce(
+                  (n, o) =>
+                    n +
+                    Object.values(o.items || {}).filter(
+                      (x) => x.status === "pending",
+                    ).length,
+                  0,
+                )
+              : key === "buy"
+                ? orders()
+                    .filter((o) => o.buyer === session.id)
+                    .reduce(
+                      (n, o) =>
+                        n +
+                        Object.values(o.items || {}).filter(
+                          (x) => x.status === "approved",
+                        ).length,
+                      0,
+                    )
+                : 0;
+          return count
+            ? `<span class="nav-badge">${count > 99 ? "99+" : count}</span>`
+            : "";
+        })()}</span><span>${title}</span></button>`,
     )
     .join("");
   $("#nav").onclick = (event) => {
     const key = event.target.closest("[data-page]")?.dataset.page;
     if (key) {
-      page = key;
-      render();
+      goPage(key);
     }
   };
 }
 function morePage() {
-  const business = [],
+  const records = [],
     management = [];
-  if (role("approver"))
-    business.push(["approve", "审批待办"], ["history", "全部申请"]);
-  if (role("drugBuyer") || role("testBuyer"))
-    business.push(["buy", "采购与送测"]);
+  if (role("approver")) records.push(["history", "全部申请"]);
   if (role("approver") || role("drugBuyer") || role("testBuyer"))
-    business.push(["stats", "支出统计"]);
+    records.push(["stats", "支出统计"]);
   if (role("approver"))
     management.push(["logs", "操作日志"], ["people", "人员管理"]);
   if (role("admin")) management.push(["backup", "备份与恢复"]);
@@ -334,27 +469,56 @@ function morePage() {
       ? `<section class="workspace-section"><h3>${title}</h3><div class="workspace-list">${links.map(([key, label]) => `<button class="workspace-link" data-workspace="${key}"><span class="workspace-icon">${icon(key)}</span><span>${label}</span><span class="chevron">${icon("arrow")}</span></button>`).join("")}</div></section>`
       : "";
   $("#app").innerHTML =
-    `<h2>更多</h2>${group("业务办理", business)}${group("管理与账号", management)}`;
+    `<h2>更多</h2>${group("查询与统计", records)}${group("管理与账号", management)}`;
   $("#app").onclick = (event) => {
     const key = event.target.closest("[data-workspace]")?.dataset.workspace;
     if (key) {
       $("#app").onclick = null;
-      page = key;
-      render();
+      goPage(key);
     }
   };
 }
 
 function itemInputs(i, item = {}) {
   let drug = draftType === "drug";
-  return `<article class="draft" data-i="${i}"><h3>条目 ${i + 1}</h3>${field("name", drug ? "药品名称" : "测试名称", item.name)}${field("spec", drug ? "规格（如 500 克/瓶）" : "测试要求", item.spec)}${field("quantity", drug ? "数量" : "样品数量", item.quantity)}${field("vendor", drug ? "供应商/购买链接（可填待定）" : "送测机构（可填待定）", item.vendor || "待定")}${field("note", "补充说明", item.note, false)}<button type="button" class="secondary remove" data-i="${i}">移除此项</button></article>`;
+  return `<article class="draft" data-i="${i}"><h3>条目 ${i + 1}</h3>${field("name", drug ? "药品名称" : "测试名称", item.name)}${field("spec", drug ? "规格（如 500 克/瓶）" : "测试要求", item.spec)}${field("quantity", drug ? "数量" : "样品数量", item.quantity)}${field("vendor", drug ? "供应商/购买链接（可填待定）" : "送测机构（可填待定）", item.vendor || "待定")}${field("note", "补充说明", item.note, false)}${draft.length > 1 ? `<button type="button" class="secondary remove" data-i="${i}">移除此项</button>` : ""}</article>`;
 }
-function readDraft() {
+function draftKey() {
+  return session?.id ? `lab-draft:${session.id}` : null;
+}
+function clearDraft() {
+  const key = draftKey();
+  if (key) sessionStorage.removeItem(key);
+}
+function saveDraft(read = true) {
+  const key = draftKey();
+  if (!key) return;
+  if (read && page === "new" && $("#new")) draft = readDraft(true);
+  try {
+    sessionStorage.setItem(key, JSON.stringify({ draft, type: draftType }));
+  } catch {}
+}
+function loadDraft() {
+  draft = [{}];
+  draftType = "drug";
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(draftKey()) || "null");
+    if (
+      Array.isArray(saved?.draft) &&
+      saved.draft.length &&
+      ["drug", "test"].includes(saved.type)
+    ) {
+      draft = saved.draft;
+      draftType = saved.type;
+    }
+  } catch {}
+}
+function readDraft(raw = false) {
   return [...document.querySelectorAll(".draft")].map((el) =>
     Object.fromEntries(
       ["name", "spec", "quantity", "vendor", "note"].map((k) => [
         k,
-        val(k, el),
+        raw ? el.querySelector(`[name="${k}"]`)?.value || "" : val(k, el),
       ]),
     ),
   );
@@ -364,22 +528,25 @@ function newPage() {
     `<h2>我要申请</h2><div class="segmented" role="group" aria-label="申请类型"><button type="button" data-type="drug" class="${draftType === "drug" ? "is-active" : ""}" aria-pressed="${draftType === "drug"}">药品采购</button><button type="button" data-type="test" class="${draftType === "test" ? "is-active" : ""}" aria-pressed="${draftType === "test"}">送外测试</button></div><form id="new">${draft.map((item, i) => itemInputs(i, item)).join("")}<div class="row"><button type="button" class="secondary" id="add">新增条目</button><button>提交申请</button></div></form>`;
   document.querySelectorAll("[data-type]").forEach((button) => {
     button.onclick = () => {
-      draft = readDraft();
+      draft = readDraft(true);
       draftType = button.dataset.type;
+      saveDraft(false);
       render();
     };
   });
   $("#add").onclick = () => {
-    draft = readDraft();
+    draft = readDraft(true);
     draft.push({});
+    saveDraft(false);
     render();
   };
   document.querySelectorAll(".remove").forEach(
     (b) =>
       (b.onclick = () => {
-        draft = readDraft();
+        draft = readDraft(true);
         if (draft.length === 1) return toast("至少保留一项");
         draft.splice(+b.dataset.i, 1);
+        saveDraft(false);
         render();
       }),
   );
@@ -414,21 +581,22 @@ function newPage() {
           "提交申请",
           JSON.stringify({
             单号: oid,
-            类型: draftType,
+            类型: draftType === "drug" ? "药品采购" : "送外测试",
             条目: items.map(({ id, name, spec, quantity, vendor, note }) => ({
-              id,
-              name,
-              spec,
-              quantity,
-              vendor,
-              note,
+              条目编号: id,
+              名称: name,
+              规格: spec,
+              数量: quantity,
+              供应商: vendor,
+              说明: note,
             })),
           }),
         );
       }).then(() => {
         draft = [{}];
+        clearDraft();
         page = "mine";
-        render();
+        goPage("mine");
         toast("申请已提交");
       }),
     );
@@ -456,21 +624,23 @@ function itemDetail(x, oid) {
     oid
       ? `<span class="record-actions"><button class="secondary" data-act="edit${kind}" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(key)}">修改</button><button class="secondary" data-act="remove${kind}" data-o="${E(oid)}" data-i="${E(x.id)}" data-record="${E(key)}">撤销</button></span>`
       : "";
-  return `<div class="item-heading"><b>${E(x.name)}</b><span class="item-heading-right"><span class="badge status-${E(x.status)}">${statuses[x.status] || E(x.status)}</span>${payments.length ? `<span class="item-amount">¥${money(paid)}</span>` : ""}</span></div><div class="item-details"><div>规格/要求：${E(x.spec)}；数量：${E(x.quantity)}</div><div>供应商/机构：${link(x.vendor)}</div>${x.note ? `<div>说明：${E(x.note)}</div>` : ""}${x.reviewNote ? `<div>驳回原因：${E(x.reviewNote)}</div>` : ""}${x.cancelNote ? `<div>取消原因：${E(x.cancelNote)}</div>` : ""}${x.buyNote ? `<div>采购备注：${E(x.buyNote)}</div>` : ""}${x.attachment ? `<div>附件链接：${link(x.attachment)}</div>` : ""}<div>已出账 ¥${money(paid)}；已退款 ¥${money(refund)}</div>${payments.map(([key, p]) => `<div class="record-line"><span>出账 ${E(p.day)} ¥${money(p.amount)}</span>${recordButtons("payment", key)}</div>`).join("")}${refunds.map(([key, p]) => `<div class="record-line"><span>退款 ${E(p.day)} ¥${money(p.amount)} ${E(p.reason)}</span>${recordButtons("refund", key)}</div>`).join("")}</div>`;
+  return `<div class="item-heading"><b>${E(x.name)}</b><span class="item-heading-right"><span class="badge status-${E(x.status)}">${statuses[x.status] || E(x.status)}</span>${payments.length ? `<span class="item-amount">¥${money(paid - refund)}</span>` : ""}</span></div><div class="item-details"><div>规格/要求：${E(x.spec)}；数量：${E(x.quantity)}</div><div>供应商/机构：${link(x.vendor)}</div>${x.note ? `<div>说明：${E(x.note)}</div>` : ""}${x.reviewNote ? `<div>驳回原因：${E(x.reviewNote)}</div>` : ""}${x.cancelNote ? `<div>取消原因：${E(x.cancelNote)}</div>` : ""}${x.buyNote ? `<div>采购备注：${E(x.buyNote)}</div>` : ""}${x.attachment ? `<div>附件链接：${link(x.attachment)}</div>` : ""}${refunds.length ? `<div class="muted">已退款 ¥${money(refund)}</div>` : ""}${payments.map(([key, p]) => `<div class="record-line"><span>出账 ${E(p.day)} ¥${money(p.amount)}</span>${recordButtons("payment", key)}</div>`).join("")}${refunds.map(([key, p]) => `<div class="record-line"><span>退款 ${E(p.day)} ¥${money(p.amount)} ${E(p.reason)}</span>${recordButtons("refund", key)}</div>`).join("")}</div>`;
 }
 function orderHeader(o) {
   const counts = {};
   Object.values(o.items || {}).forEach(
     (x) => (counts[x.status] = (counts[x.status] || 0) + 1),
   );
-  return `<div class="order-heading"><h3>${o.type === "drug" ? "药品采购" : "送外测试"} · ${E(o.applicantName)}</h3><div class="order-meta"><span>${E(o.id)}</span><span>${date(o.createdAt)}</span></div></div><div class="order-status">${Object.entries(
+  return `<div class="order-heading"><h3>${o.type === "drug" ? "药品采购" : "送外测试"} · ${E(o.applicantName)}</h3><div class="order-status">${Object.entries(
     counts,
   )
     .map(
       ([s, n]) =>
         `<span class="badge status-${E(s)}">${statuses[s]} ${n} 项</span>`,
     )
-    .join("")}</div>`;
+    .join(
+      "",
+    )}</div></div><div class="order-meta">${E(o.id)} · ${date(o.createdAt)}</div>`;
 }
 
 function mine() {
@@ -483,7 +653,7 @@ function mine() {
               `<article>${orderHeader(o)}${Object.values(o.items || {})
                 .map(
                   (x) =>
-                    `<div class="item">${itemDetail(x)}${x.status === "pending" ? `<div class="row"><button class="secondary" data-act="edit" data-o="${E(o.id)}" data-i="${E(x.id)}">修改</button><button class="secondary" data-act="withdraw" data-o="${E(o.id)}" data-i="${E(x.id)}">撤回</button></div>` : ""}${x.status === "rejected" ? `<button class="secondary" data-act="copy" data-o="${E(o.id)}" data-i="${E(x.id)}">复制重提</button>` : ""}</div>`,
+                    `<div class="item">${itemDetail(x)}${x.status === "pending" ? `<div class="row"><button class="secondary" data-act="edit" data-o="${E(o.id)}" data-i="${E(x.id)}">修改</button><button class="secondary" data-act="withdraw" data-o="${E(o.id)}" data-i="${E(x.id)}">撤回</button></div>` : ""}${["rejected", "done", "withdrawn", "cancelled"].includes(x.status) ? `<button class="secondary" data-act="copy" data-o="${E(o.id)}" data-i="${E(x.id)}">${x.status === "rejected" ? "复制重提" : "再来一单"}</button>` : ""}</div>`,
                 )
                 .join("")}${Object.values(o.extras || {})
                 .map(
@@ -512,13 +682,13 @@ function approve() {
         ? list
             .map(
               (o) =>
-                `<article>${orderHeader(o)}<p class="muted">等待 ${Math.floor((Date.now() - o.createdAt) / 86400000)} 天</p><form class="review" data-o="${E(o.id)}" data-rev="${o.revision}">${Object.values(
+                `<article>${orderHeader(o)}<p class="muted">等待 ${Math.floor((Date.now() - o.createdAt) / 86400000)} 天</p><form class="review" data-o="${E(o.id)}" data-rev="${o.revision}"><button type="button" class="secondary approve-all">全部通过</button>${Object.values(
                   o.items || {},
                 )
                   .filter((x) => x.status === "pending")
                   .map(
                     (x) =>
-                      `<div class="item" data-item="${E(x.id)}">${itemDetail(x)}<select name="decision" required><option value="">选择审批结果</option><option value="approved">通过</option><option value="rejected">驳回</option></select>${field("reason", "驳回理由（驳回时必填）", "", false)}</div>`,
+                      `<div class="item" data-item="${E(x.id)}">${itemDetail(x)}<select name="decision" required><option value="">选择审批结果</option><option value="approved">通过</option><option value="rejected">驳回</option></select><div class="reason-field" hidden>${field("reason", "驳回理由（驳回时必填）", "", false)}</div></div>`,
                   )
                   .join(
                     "",
@@ -543,6 +713,23 @@ function approve() {
   document.querySelectorAll(".review").forEach((f) => {
     let select = f.elements.buyer;
     if (select.options.length === 2) select.selectedIndex = 1;
+    f.querySelectorAll("[data-item]").forEach((el) => {
+      const dec = el.querySelector('[name="decision"]');
+      const box = el.querySelector(".reason-field");
+      const toggle = () => {
+        const isRej = dec.value === "rejected";
+        box.hidden = !isRej;
+        if (!isRej) el.querySelector('[name="reason"]').value = "";
+      };
+      dec.addEventListener("change", toggle);
+      dec.addEventListener("input", toggle);
+    });
+    f.querySelector(".approve-all").onclick = () => {
+      f.querySelectorAll('[name="decision"]').forEach((select) => {
+        select.value = "approved";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    };
     f.onsubmit = async (e) => {
       e.preventDefault();
       const decisions = [...f.querySelectorAll("[data-item]")].map((el) => ({
@@ -550,6 +737,11 @@ function approve() {
         status: val("decision", el),
         reason: val("reason", el),
       }));
+      if (
+        !decisions.length ||
+        decisions.some((d) => !["approved", "rejected"].includes(d.status))
+      )
+        return toast("请处理所有待审批条目");
       if (decisions.some((d) => d.status === "rejected" && !d.reason))
         return toast("驳回须填写理由");
       const hasApproved = decisions.some((d) => d.status === "approved");
@@ -601,7 +793,11 @@ function approve() {
             JSON.stringify({
               单号: o.id,
               采购人: root.users[buyer]?.name || "无",
-              结果: decisions,
+              结果: decisions.map((d) => ({
+                条目: o.items[d.id].name,
+                结果: statuses[d.status],
+                原因: d.reason,
+              })),
             }),
           );
         }).then(() => toast("审批完成")),
@@ -609,37 +805,50 @@ function approve() {
     };
   });
 }
+function reassignButton(o) {
+  return role("approver") &&
+    Object.values(o.items || {}).some((x) => x.status === "approved")
+    ? `<button class="secondary" data-act="reassign" data-o="${E(o.id)}">改派采购人</button>`
+    : "";
+}
 function buy() {
-  let list = orders()
+  let all = orders()
     .filter((o) => o.buyer === session.id || role("admin"))
     .filter((o) =>
       Object.values(o.items || {}).some((x) =>
         ["approved", "done", "cancelled"].includes(x.status),
       ),
     );
-  const waiting = list.reduce(
+  const waiting = all.reduce(
     (sum, o) =>
       sum +
       Object.values(o.items || {}).filter((x) => x.status === "approved")
         .length,
     0,
   );
-  const completed = list.reduce(
+  const completed = all.reduce(
     (sum, o) =>
       sum +
       Object.values(o.items || {}).filter((x) => x.status === "done").length,
     0,
   );
+  const visibleStatuses =
+    buyTab === "pending" ? ["approved"] : ["done", "cancelled"];
+  const list = all.filter((o) =>
+    Object.values(o.items || {}).some((x) =>
+      visibleStatuses.includes(x.status),
+    ),
+  );
   $("#app").innerHTML =
-    `<div class="page-heading"><h2>采购与送测</h2><span class="heading-summary">待处理 ${waiting} 项 · 已完成 ${completed} 项</span></div>${
+    `<div class="page-heading"><h2>采购与送测</h2><span class="heading-summary">待处理 ${waiting} 项 · 已完成 ${completed} 项</span></div><div class="segmented" role="group" aria-label="采购状态"><button type="button" data-buy-tab="pending" class="${buyTab === "pending" ? "is-active" : ""}" aria-pressed="${buyTab === "pending"}">待处理</button><button type="button" data-buy-tab="completed" class="${buyTab === "completed" ? "is-active" : ""}" aria-pressed="${buyTab === "completed"}">已完成与已取消</button></div>${
       list.length
         ? list
             .map(
               (o) =>
-                `<article>${orderHeader(o)}${Object.values(o.items || {})
-                  .filter((x) =>
-                    ["approved", "done", "cancelled"].includes(x.status),
-                  )
+                `<article>${orderHeader(o)}${reassignButton(o)}${Object.values(
+                  o.items || {},
+                )
+                  .filter((x) => visibleStatuses.includes(x.status))
                   .map(
                     (x) =>
                       `<div class="item">${itemDetail(x, o.id)}${x.status === "approved" ? `<p class="muted">待处理 ${Math.floor((Date.now() - x.reviewedAt) / 86400000)} 天</p><div class="row"><button data-act="payment" data-o="${o.id}" data-i="${x.id}">记录出账</button><button class="secondary" data-act="buyinfo" data-o="${o.id}" data-i="${x.id}">填写采购信息</button><button data-act="done" data-o="${o.id}" data-i="${x.id}">办结</button><button class="danger" data-act="cancel" data-o="${o.id}" data-i="${x.id}">取消采购</button></div>` : x.status === "done" ? `<div class="row"><button class="secondary" data-act="buyinfo" data-o="${o.id}" data-i="${x.id}">修改采购信息</button><button class="secondary" data-act="refund" data-o="${o.id}" data-i="${x.id}">记录退款</button></div>` : ""}</div>`,
@@ -656,8 +865,16 @@ function buy() {
                   )}<button class="secondary" data-act="extra" data-o="${o.id}">添加附加费用</button></div></article>`,
             )
             .join("")
-        : "<p>暂无指派给你的采购单</p>"
+        : "<p>暂无符合条件的采购单</p>"
     }`;
+  document.querySelectorAll("[data-buy-tab]").forEach(
+    (button) =>
+      (button.onclick = () => {
+        buyTab = button.dataset.buyTab;
+        editing = false;
+        render();
+      }),
+  );
 }
 function validDay(d) {
   if (
@@ -672,11 +889,51 @@ async function action(a, oid, iid, rid) {
   const o = state.orders?.[oid],
     x = o?.items?.[iid];
   if (!o) throw Error("申请不存在");
+  if (a === "reassign") {
+    if (!role("approver")) throw Error("审批管理员权限已失效");
+    const buyerRole = o.type === "drug" ? "drugBuyer" : "testBuyer";
+    const candidates = Object.entries(state.users || {}).filter(
+      ([, u]) => u.active && u.roles?.[buyerRole],
+    );
+    const fields = `<label><span>采购人 *</span><select name="buyer" required><option value="">请选择</option>${candidates.map(([uid, u]) => `<option value="${E(uid)}" ${uid === o.buyer ? "selected" : ""}>${E(u.name)}</option>`).join("")}</select></label>`;
+    const values = await modalForm({
+      title: "改派采购人",
+      description: "该单全部待处理条目将交由新采购人办理。",
+      fields,
+    });
+    if (!values) return false;
+    if (values.buyer === o.buyer) return false;
+    return change((root) => {
+      authorize(root, "approver");
+      const order = root.orders?.[oid];
+      if (
+        !order ||
+        order.revision !== o.revision ||
+        order.buyer !== o.buyer ||
+        !Object.values(order.items || {}).some(
+          (item) => item.status === "approved",
+        )
+      )
+        throw Error("申请状态已变化，请重新查看");
+      const next = root.users?.[values.buyer];
+      if (!next?.active || !next.roles?.[buyerRole])
+        throw Error("采购人已停用或角色已变更");
+      const previous = root.users?.[order.buyer]?.name || "未指派";
+      order.buyer = values.buyer;
+      order.revision = (order.revision || 0) + 1;
+      log(
+        root,
+        "business",
+        "改派采购人",
+        JSON.stringify({ 单号: oid, 原采购人: previous, 新采购人: next.name }),
+      );
+    });
+  }
   if (a === "copy") {
     draftType = o.type;
     draft = [{ ...x }];
-    page = "new";
-    render();
+    saveDraft(false);
+    goPage("new");
     toast("已复制到申请表单");
     return false;
   }
@@ -704,9 +961,22 @@ async function action(a, oid, iid, rid) {
         "business",
         "修改申请",
         JSON.stringify({
-          order: oid,
-          before: x,
-          after: { name, spec, quantity, vendor, note },
+          单号: oid,
+          条目: x.name,
+          修改前: {
+            名称: x.name,
+            规格: x.spec,
+            数量: x.quantity,
+            供应商: x.vendor,
+            说明: x.note,
+          },
+          修改后: {
+            名称: name,
+            规格: spec,
+            数量: quantity,
+            供应商: vendor,
+            说明: note,
+          },
         }),
       );
     });
@@ -726,7 +996,7 @@ async function action(a, oid, iid, rid) {
         root,
         "business",
         "撤回条目",
-        JSON.stringify({ 单号: oid, 条目: iid, 名称: y.name }),
+        JSON.stringify({ 单号: oid, 条目: y.name, 条目编号: iid }),
       );
     });
   }
@@ -765,7 +1035,14 @@ async function action(a, oid, iid, rid) {
         root,
         "business",
         "撤销" + (key === "payments" ? "出账" : "退款"),
-        JSON.stringify({ oid, iid, before, reason }),
+        JSON.stringify({
+          单号: oid,
+          条目: item.name,
+          金额: money(before.amount),
+          日期: before.day,
+          原因: reason,
+          原退款原因: before.reason || "",
+        }),
       );
     });
   }
@@ -808,7 +1085,20 @@ async function action(a, oid, iid, rid) {
         root,
         "business",
         "修改" + (key === "payments" ? "出账" : "退款"),
-        JSON.stringify({ oid, iid, before, after: record }),
+        JSON.stringify({
+          单号: oid,
+          条目: item.name,
+          修改前: {
+            金额: money(before.amount),
+            日期: before.day,
+            原因: before.reason || "",
+          },
+          修改后: {
+            金额: money(record.amount),
+            日期: record.day,
+            原因: record.reason || "",
+          },
+        }),
       );
     });
   }
@@ -866,7 +1156,13 @@ async function action(a, oid, iid, rid) {
         root,
         "business",
         { payment: "记录出账", refund: "记录退款", extra: "记录附加费用" }[a],
-        JSON.stringify({ oid, iid, amount, day, reason }),
+        JSON.stringify({
+          单号: oid,
+          条目: item?.name || "附加费用",
+          金额: money(amount),
+          日期: day,
+          原因: reason,
+        }),
       );
     });
   }
@@ -901,10 +1197,14 @@ async function action(a, oid, iid, rid) {
         "business",
         "修改采购信息",
         JSON.stringify({
-          oid,
-          iid,
-          before,
-          after: { vendor, buyNote, attachment },
+          单号: oid,
+          条目: y.name,
+          修改前: {
+            供应商: before.vendor,
+            备注: before.buyNote,
+            附件: before.attachment,
+          },
+          修改后: { 供应商: vendor, 备注: buyNote, 附件: attachment },
         }),
       );
     });
@@ -925,7 +1225,21 @@ async function action(a, oid, iid, rid) {
         throw Error("请先记录至少一笔出账");
       y.status = "done";
       y.doneAt = Date.now();
-      log(root, "business", "办结", oid + " " + iid);
+      log(
+        root,
+        "business",
+        "办结",
+        JSON.stringify({
+          单号: oid,
+          条目: y.name,
+          出账总额: money(
+            Object.values(y.payments || {}).reduce(
+              (sum, p) => sum + p.amount,
+              0,
+            ),
+          ),
+        }),
+      );
     });
   }
   if (a === "cancel") {
@@ -944,7 +1258,12 @@ async function action(a, oid, iid, rid) {
         throw Error("已有出账记录，请先处理账务");
       y.status = "cancelled";
       y.cancelNote = reason;
-      log(root, "business", "取消采购", oid + " " + iid + " " + reason);
+      log(
+        root,
+        "business",
+        "取消采购",
+        JSON.stringify({ 单号: oid, 条目: y.name, 原因: reason }),
+      );
     });
   }
   if (a === "revoke") {
@@ -961,7 +1280,17 @@ async function action(a, oid, iid, rid) {
       if (p.revoked) throw Error("费用已撤销");
       p.revoked = true;
       p.revokeReason = reason;
-      log(root, "business", "撤销附加费用", oid + " " + iid + " " + reason);
+      log(
+        root,
+        "business",
+        "撤销附加费用",
+        JSON.stringify({
+          单号: oid,
+          费用: p.reason,
+          金额: money(p.amount),
+          原因: reason,
+        }),
+      );
     });
   }
 }
@@ -1019,39 +1348,49 @@ function stats() {
           note: "",
         });
   }
-  let month = window.statMonth || today().slice(0, 7),
+  let month = window.statMonth ?? today().slice(0, 7),
     type = window.statType || "",
     person = window.statPerson || "";
-  let filtered = rows
-    .filter(
-      (r) =>
-        r.day.startsWith(month) &&
-        (!type || r.type === type) &&
-        (!person || r.person.includes(person)),
-    )
-    .sort((a, b) => b.day.localeCompare(a.day));
-  let group = (key, label) => {
-    const totals = {};
-    for (const r of filtered) {
-      const k = key(r);
-      totals[k] = (totals[k] || 0) + r.amount;
-    }
-    return `<div class="card"><b>${label}</b>${
-      Object.entries(totals)
-        .map(([k, v]) => `<div>${E(k)}：¥${money(v)}</div>`)
-        .join("") || "<div>暂无数据</div>"
-    }</div>`;
-  };
+  let currentFiltered = [];
   $("#app").innerHTML =
-    `<h2>支出统计</h2><div class="row">${field("month", "出账月份", month, true, "month")}<label><span>类型</span><select id="st"><option value="">全部</option><option value="drug" ${type === "drug" ? "selected" : ""}>药品采购</option><option value="test" ${type === "test" ? "selected" : ""}>送外测试</option></select></label>${field("person", "申请人", person, false)}</div><div class="row"><button id="filter">筛选</button><button class="secondary" id="csv">导出 CSV</button></div><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p><div class="summary-bar"><span>净支出 <strong>¥${money(filtered.reduce((sum, r) => sum + r.amount, 0))}</strong></span><span>${filtered.length} 笔记录</span></div><div class="row">${group((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型汇总")}${group((r) => r.person, "按申请人汇总")}</div><h3>收支明细</h3>${filtered.map((r) => `<div class="card">${E(r.day)} · ${E(r.kind)} · ${r.type === "drug" ? "药品" : "送测"} · ${E(r.person)} · ${E(r.name)} <b>¥${money(r.amount)}</b><div class="muted">单号：${E(r.order)} ${E(r.note)}</div></div>`).join("") || "<p>暂无记录</p>"}`;
-  $("#filter").onclick = () => {
-    window.statMonth = val("month");
-    window.statType = $("#st").value;
-    window.statPerson = val("person");
-    render();
+    `${subHeader("支出统计", '<button class="secondary" id="csv">导出 CSV</button>')}<div class="filter-bar">${field("month", "出账月份", month, false, "month")}<label><span>类型</span><select id="st"><option value="">全部</option><option value="drug" ${type === "drug" ? "selected" : ""}>药品采购</option><option value="test" ${type === "test" ? "selected" : ""}>送外测试</option></select></label><label class="filter-search"><span>申请人</span><input name="person" type="search" value="${E(person)}" placeholder="按申请人筛选"></label></div><p class="download-hint">如微信内无法下载 CSV，请点右上角在浏览器中打开</p><div id="stats-body"></div>`;
+  const updateStats = () => {
+    month = val("month");
+    type = $("#st").value;
+    person = val("person");
+    window.statMonth = month;
+    window.statType = type;
+    window.statPerson = person;
+    currentFiltered = rows
+      .filter(
+        (r) =>
+          (!month || r.day.startsWith(month)) &&
+          (!type || r.type === type) &&
+          (!person || r.person.includes(person)),
+      )
+      .sort((a, b) => b.day.localeCompare(a.day));
+    const group = (key, label) => {
+      const totals = {};
+      for (const r of currentFiltered) {
+        const k = key(r);
+        totals[k] = (totals[k] || 0) + r.amount;
+      }
+      return `<div class="card"><b>${label}</b>${
+        Object.entries(totals)
+          .map(([k, v]) => `<div>${E(k)}：¥${money(v)}</div>`)
+          .join("") || '<div class="muted">暂无数据</div>'
+      }</div>`;
+    };
+    $("#stats-body").innerHTML =
+      `<div class="summary-bar"><span>净支出 <strong>¥${money(currentFiltered.reduce((sum, r) => sum + r.amount, 0))}</strong></span><span>${currentFiltered.length} 笔记录</span></div><div class="row">${group((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型汇总")}${group((r) => r.person, "按申请人汇总")}</div><h3>收支明细</h3>${currentFiltered.map((r) => `<div class="card">${E(r.day)} · ${E(r.kind)} · ${r.type === "drug" ? "药品" : "送测"} · ${E(r.person)} · ${E(r.name)} <b>¥${money(r.amount)}</b><div class="muted">单号：${E(r.order)} ${E(r.note)}</div></div>`).join("") || '<div class="empty-state">暂无记录</div>'}`;
   };
+  ['[name="month"]', "#st", '[name="person"]'].forEach((selector) => {
+    $(selector).addEventListener("input", updateStats);
+    $(selector).addEventListener("change", updateStats);
+  });
+  updateStats();
   $("#csv").onclick = () => {
-    const rows = [
+    const csvRows = [
       [
         "日期",
         "收支类型",
@@ -1066,7 +1405,7 @@ function stats() {
         "金额（元）",
         "备注",
       ],
-      ...filtered.map((r) => [
+      ...currentFiltered.map((r) => [
         r.day,
         r.kind,
         r.type === "drug" ? "药品采购" : "送外测试",
@@ -1081,7 +1420,7 @@ function stats() {
         r.note,
       ]),
     ];
-    const csv = rows
+    const csv = csvRows
       .map((row) =>
         row
           .map((v) => {
@@ -1106,7 +1445,7 @@ function download(content, name, type = "application/json") {
 function history() {
   const list = orders();
   $("#app").innerHTML =
-    `<div class="page-heading"><h2>全部申请</h2></div><div class="filter-bar"><label><span>状态</span><select id="history-status"><option value="">全部状态</option>${Object.entries(
+    `${subHeader("全部申请")}<div class="filter-bar"><label><span>状态</span><select id="history-status"><option value="">全部状态</option>${Object.entries(
       statuses,
     )
       .map(([key, label]) => `<option value="${key}">${label}</option>`)
@@ -1141,7 +1480,7 @@ function history() {
       filtered
         .map(
           (o) =>
-            `<article>${orderHeader(o)}<p class="muted">采购人：${E(state.users?.[o.buyer]?.name || "未指派")}</p>${Object.values(
+            `<article>${orderHeader(o)}<p class="muted">采购人：${E(state.users?.[o.buyer]?.name || "未指派")}</p>${reassignButton(o)}${Object.values(
               o.items || {},
             )
               .map((x) => `<div class="item">${itemDetail(x)}</div>`)
@@ -1154,6 +1493,9 @@ function history() {
         )
         .join("") || '<div class="empty-state">没有找到符合条件的申请</div>';
   };
+  $("#history-status").value = filterMemory.history.status || "";
+  $("#history-type").value = filterMemory.history.type || "";
+  $("#history-query").value = filterMemory.history.query || "";
   ["#history-status", "#history-type", "#history-query"].forEach((selector) => {
     $(selector).addEventListener("input", update);
     $(selector).addEventListener("change", update);
@@ -1165,7 +1507,7 @@ function logs() {
     .filter((x) => role("admin") || x.kind === "business")
     .sort((a, b) => b.at - a.at);
   $("#app").innerHTML =
-    `<div class="page-heading"><div><h2>操作日志</h2></div>${role("admin") ? '<button id="clear-logs" class="danger">清除日志</button>' : ""}</div><div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
+    `${subHeader("操作日志", role("admin") ? '<button id="clear-logs" class="danger">清除日志</button>' : "")}<div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
   const update = () => {
     const kind = $("#log-type").value,
       query = $("#log-query").value.trim().toLowerCase();
@@ -1187,6 +1529,8 @@ function logs() {
         )
         .join("") || '<div class="empty-state">没有找到符合条件的日志</div>';
   };
+  $("#log-type").value = filterMemory.logs.type || "";
+  $("#log-query").value = filterMemory.logs.query || "";
   ["#log-type", "#log-query"].forEach((selector) => {
     $(selector).addEventListener("input", update);
     $(selector).addEventListener("change", update);
@@ -1216,7 +1560,7 @@ function logs() {
 function people() {
   let list = Object.entries(state.users || {});
   $("#app").innerHTML =
-    `<h2>人员管理</h2><form id="adduser">${field("name", "新增人员姓名")}<button>新增人员</button></form>${list
+    `${subHeader("人员管理")}<form id="adduser">${field("name", "新增人员姓名")}<button>新增人员</button></form>${list
       .map(
         ([uid, u]) =>
           `<article><b>${E(u.name)}</b> ${u.active ? "" : "（已停用）"}<div class="row"><button class="secondary" data-person="toggle" data-id="${E(uid)}">${u.active ? "停用" : "启用"}</button><button class="secondary" data-person="roles" data-id="${E(uid)}">分配角色</button>${role("admin") && !u.roles?.admin ? `<button class="secondary" data-person="reset" data-id="${E(uid)}">重置口令</button>` : ""}<button class="danger" data-person="delete" data-id="${E(uid)}">删除</button></div><p class="muted">${
@@ -1292,9 +1636,17 @@ async function personAction(a, uid) {
         "person",
         "调整角色",
         JSON.stringify({
-          name: u.name,
-          before: current,
-          after: { approver, drugBuyer, testBuyer },
+          姓名: u.name,
+          修改前: {
+            审批管理员: !!current.approver,
+            药品采购人: !!current.drugBuyer,
+            送测采购人: !!current.testBuyer,
+          },
+          修改后: {
+            审批管理员: approver,
+            药品采购人: drugBuyer,
+            送测采购人: testBuyer,
+          },
         }),
       );
     });
@@ -1330,12 +1682,12 @@ async function personAction(a, uid) {
       if (used) throw Error("该人员已有历史记录，只能停用");
       delete root.users[uid];
     }
-    log(root, "person", a, u.name);
+    log(root, "person", verb, u.name);
   });
 }
 function password() {
   $("#app").innerHTML =
-    `<h2>修改口令</h2><form id="pass">${field("old", "当前口令", "", true, "password")}${field("new", "新口令（至少 6 位）", "", true, "password")}${field("confirm", "确认新口令", "", true, "password")}<button>保存</button></form>`;
+    `${subHeader("修改口令")}<div class="card"><form id="pass">${field("old", "当前口令", "", true, "password")}${field("new", "新口令（至少 6 位）", "", true, "password")}${field("confirm", "确认新口令", "", true, "password")}<button>保存</button></form></div>`;
   $("#pass").onsubmit = (e) => {
     e.preventDefault();
     let old = val("old"),
@@ -1360,7 +1712,7 @@ function password() {
 }
 function backup() {
   $("#app").innerHTML =
-    `<h2>备份与恢复</h2><p>备份包含全部申请、日志和明文口令，请妥善保管。</p><button id="export">导出完整备份</button><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p><hr><label><span>选择备份 JSON 文件</span><input type="file" id="restore" accept="application/json,.json"></label><button id="restorebtn" class="danger">恢复备份</button>`;
+    `${subHeader("备份与恢复")}<div class="card"><h3>数据备份</h3><p class="muted">备份包含全部申请、日志和明文口令，请妥善保管。</p><button id="export">导出完整备份</button><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p></div><div class="card"><h3>从备份恢复</h3><label><span>选择备份 JSON 文件</span><input type="file" id="restore" accept="application/json,.json"></label><button id="restorebtn" class="danger">恢复备份</button></div><div class="card"><h3>测试期一键重置</h3><p class="muted">一键清空所有测试申请单与操作日志（仅你本人可见此入口）。</p><label class="check-option"><input type="checkbox" id="reset-users"><span>同时删除除自己外的其他测试人员</span></label><div class="row" style="margin-top:12px"><button id="resetbtn" class="danger">一键重置数据</button></div></div>`;
   $("#export").onclick = () =>
     download(
       JSON.stringify(
@@ -1448,6 +1800,38 @@ function backup() {
         toast("已恢复，请重新登录");
       })(),
     );
+  $("#resetbtn").onclick = () =>
+    handle(
+      (async () => {
+        const clearUsers = $("#reset-users").checked;
+        const desc = clearUsers
+          ? "将清空全部申请单、全部操作日志，并删除除你本人以外的所有成员。此操作不可撤销。"
+          : "将清空全部申请单与操作日志，保留现有人员名单。此操作不可撤销。";
+        const res = await modalForm({
+          title: "一键重置测试数据",
+          description: desc,
+          fields: field("confirm", "请输入「重置」确认"),
+          submit: "确认重置",
+          danger: true,
+        });
+        if (!res) return;
+        if (res.confirm !== "重置") throw Error("请输入「重置」二字以确认");
+        await change((root) => {
+          authorize(root, "admin");
+          root.orders = {};
+          root.logs = {};
+          if (clearUsers) {
+            const me = root.users?.[session.id];
+            root.users = me ? { [session.id]: me } : {};
+          }
+        });
+        toast(
+          clearUsers
+            ? "已清空全部申请、日志和测试人员"
+            : "已清空全部申请与日志",
+        );
+      })(),
+    );
 }
 function render() {
   if (loading) return;
@@ -1478,16 +1862,80 @@ function render() {
   else if (page === "password") password();
   else {
     page = "new";
+    if (location.hash !== "#new") window.history.replaceState(null, "", "#new");
     newPage();
   }
 }
-document.addEventListener("input", (e) => {
-  if (e.target.closest("#app")) editing = true;
-});
-document.addEventListener("change", (e) => {
-  if (e.target.closest("#app")) editing = true;
+function refreshListView() {
+  const activeElement = document.activeElement;
+  const focusedFilter =
+    ["history", "logs", "stats"].includes(page) &&
+    activeElement?.closest(".filter-bar")
+      ? activeElement
+      : null;
+  const selector = focusedFilter?.id
+    ? `#${focusedFilter.id}`
+    : focusedFilter?.name
+      ? `[name="${focusedFilter.name}"]`
+      : null;
+  let start, end;
+  try {
+    start = focusedFilter?.selectionStart;
+    end = focusedFilter?.selectionEnd;
+  } catch {}
+  render();
+  const replacement = selector && $(selector);
+  if (replacement) {
+    replacement.focus({ preventScroll: true });
+    try {
+      if (start != null && end != null)
+        replacement.setSelectionRange(start, end);
+    } catch {}
+  }
+}
+function handleInput(event) {
+  if (!event.target.closest("#app")) return;
+  if (page === "new") {
+    editing = true;
+    saveDraft();
+  } else if (["approve", "password"].includes(page)) editing = true;
+  if (page === "history")
+    filterMemory.history = {
+      status: $("#history-status").value,
+      type: $("#history-type").value,
+      query: $("#history-query").value,
+    };
+  if (page === "logs")
+    filterMemory.logs = {
+      type: $("#log-type").value,
+      query: $("#log-query").value,
+    };
+}
+document.addEventListener("input", handleInput);
+document.addEventListener("change", handleInput);
+document.addEventListener("focusout", (event) => {
+  if (
+    !event.target.closest("#app") ||
+    !["new", "approve", "password"].includes(page)
+  )
+    return;
+  setTimeout(() => {
+    if (!$("#app").contains(document.activeElement)) {
+      editing = false;
+      if (pendingRedraw && !$("#modal").open) {
+        pendingRedraw = false;
+        if (page === "new") saveDraft();
+        render();
+      }
+    }
+  }, 0);
 });
 document.addEventListener("click", (e) => {
+  let back = e.target.closest("[data-back]");
+  if (back) {
+    goPage(back.dataset.back);
+    return;
+  }
   let b = e.target.closest("[data-act]");
   if (b)
     handle(
@@ -1507,6 +1955,9 @@ document.addEventListener("click", (e) => {
 });
 try {
   session = JSON.parse(localStorage.getItem("lab-session") || "null");
+  if (session) loadDraft();
+  const initialPage = location.hash.slice(1);
+  if (PAGES.includes(initialPage)) page = initialPage;
   if (
     !window.firebase ||
     !window.FIREBASE_CONFIG ||
@@ -1515,6 +1966,18 @@ try {
     throw Error("请先配置 config/firebase-env.js");
   firebase.initializeApp(window.FIREBASE_CONFIG);
   db = firebase.database();
+  try {
+    db.ref(".info/connected").on(
+      "value",
+      (snapshot) => {
+        const connected = snapshot.val();
+        if (typeof connected !== "boolean") return;
+        connectionState = connected;
+        updateNetworkWarning();
+      },
+      () => {},
+    );
+  } catch {} // The status path may be unavailable in lightweight test environments.
   let timeout = setTimeout(() => {
     if (loading)
       $("#app").innerHTML = "<p>网络连接较慢，请检查网络或刷新重试。</p>";
@@ -1525,9 +1988,18 @@ try {
       clearTimeout(timeout);
       state = snap.val() || {};
       loading = false;
-      if (editing && session && active()) {
-        toast("数据已更新；提交时会检查最新状态");
-      } else render();
+      if (
+        session &&
+        active() &&
+        ((editing && ["new", "approve", "password"].includes(page)) ||
+          $("#modal").open)
+      ) {
+        pendingRedraw = true;
+        nav();
+      } else {
+        pendingRedraw = false;
+        refreshListView();
+      }
     },
     (error) => {
       $("#app").textContent = "数据库连接失败：" + error.message;

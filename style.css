@@ -221,13 +221,35 @@ main {
 }
 .page-heading {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
   margin-bottom: 14px;
 }
 .page-heading h2 {
   margin: 0;
+}
+.sub-heading-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.back-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 36px;
+  padding: 4px 8px 4px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  font-size: 14px;
+  font-weight: 500;
+}
+.back-button svg {
+  width: 18px;
+  height: 18px;
 }
 .heading-summary {
   font-size: 12px;
@@ -237,7 +259,9 @@ main {
 .segmented {
   display: flex;
   margin-bottom: 14px;
-  border-bottom: 1px solid var(--border);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
   background: #fff;
 }
 .segmented button {
@@ -279,28 +303,28 @@ article,
 }
 .order-heading {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .order-heading h3 {
   flex: 1;
-  min-width: 0;
+  min-width: 140px;
 }
 .order-meta {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  flex: none;
+  margin-top: 4px;
   color: var(--muted);
   font-size: 12px;
-  text-align: right;
 }
 .order-status {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
-  margin-top: 6px;
+  justify-content: flex-end;
+}
+.reason-field[hidden] {
+  display: none;
 }
 .item {
   margin: 12px 0 0;
@@ -699,4 +723,28 @@ dialog::backdrop {
     background: #d9dde3;
     border-radius: 3px;
   }
+}
+.nav-icon {
+  position: relative;
+}
+.nav-badge {
+  position: absolute;
+  top: -6px;
+  right: -13px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: #e5484d;
+  color: #fff;
+  font-size: 10px;
+  line-height: 17px;
+  text-align: center;
+}
+#network-warning:not([hidden]) {
+  padding: 7px 16px;
+  background: #fff5e8;
+  color: #9e5900;
+  font-size: 13px;
+  text-align: center;
 }
