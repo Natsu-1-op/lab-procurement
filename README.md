@@ -15,7 +15,7 @@
 2. 将 `config/firebase-env.example.js` 复制为 `config/firebase-env.js` 并填入 Web 配置。此配置不提交到仓库。
 3. 在空数据库初始化一名管理员，可参考 `seed.json`。**不要覆盖已有数据库**。
 4. 在目录内运行 `python3 -m http.server 8000`，访问 `http://localhost:8000`。`lib/` 中包含 Firebase Web SDK 8.10.1，不需要构建。
-5. `firebase.json` 当前指向拒绝所有客户端访问的 `firebase-locked.rules.json`；`database.rules.json` 是用于此应用的公开读写规则。启用前必须确认风险和管理员口令初始化方式。
+5. `firebase.json` 指向应用使用的公开读写规则 `database.rules.json`；如需临时关闭客户端访问，可使用 `firebase-locked.rules.json`。部署规则前必须确认风险。
 
 ## 测试
 

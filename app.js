@@ -664,7 +664,7 @@ async function action(a, oid, iid, rid) {
     draft = [{ ...x }];
     page = "new";
     render();
-    return;
+    return false;
   }
   if (a === "edit") {
     const values = await modalForm({
@@ -1021,7 +1021,7 @@ function stats() {
     }</div>`;
   };
   $("#app").innerHTML =
-    `<h2>支出统计</h2><div class="row">${field("month", "出账月份", month, true, "month")}<label><span>类型</span><select id="st"><option value="">全部</option><option value="drug" ${type === "drug" ? "selected" : ""}>药品采购</option><option value="test" ${type === "test" ? "selected" : ""}>送外测试</option></select></label>${field("person", "申请人", person, false)}</div><button id="filter">筛选</button> <button class="secondary" id="csv">导出 CSV</button><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p><div class="kpi-grid"><div class="kpi"><span>本月净支出</span><strong>¥${money(filtered.reduce((sum, r) => sum + r.amount, 0))}</strong></div><div class="kpi"><span>收支记录</span><strong>${filtered.length}<small> 笔</small></strong></div></div><div class="row">${group((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型汇总")}${group((r) => r.person, "按申请人汇总")}</div><h3>收支明细</h3>${filtered.map((r) => `<div class="card">${E(r.day)} · ${E(r.kind)} · ${r.type === "drug" ? "药品" : "送测"} · ${E(r.person)} · ${E(r.name)} <b>¥${money(r.amount)}</b><div class="muted">单号：${E(r.order)} ${E(r.note)}</div></div>`).join("") || "<p>暂无记录</p>"}`;
+    `<h2>支出统计</h2><div class="row">${field("month", "出账月份", month, true, "month")}<label><span>类型</span><select id="st"><option value="">全部</option><option value="drug" ${type === "drug" ? "selected" : ""}>药品采购</option><option value="test" ${type === "test" ? "selected" : ""}>送外测试</option></select></label>${field("person", "申请人", person, false)}</div><div class="row"><button id="filter">筛选</button><button class="secondary" id="csv">导出 CSV</button></div><p class="download-hint">如微信内无法下载，请点右上角在浏览器中打开</p><div class="kpi-grid"><div class="kpi"><span>本月净支出</span><strong>¥${money(filtered.reduce((sum, r) => sum + r.amount, 0))}</strong></div><div class="kpi"><span>收支记录</span><strong>${filtered.length}<small> 笔</small></strong></div></div><div class="row">${group((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型汇总")}${group((r) => r.person, "按申请人汇总")}</div><h3>收支明细</h3>${filtered.map((r) => `<div class="card">${E(r.day)} · ${E(r.kind)} · ${r.type === "drug" ? "药品" : "送测"} · ${E(r.person)} · ${E(r.name)} <b>¥${money(r.amount)}</b><div class="muted">单号：${E(r.order)} ${E(r.note)}</div></div>`).join("") || "<p>暂无记录</p>"}`;
   $("#filter").onclick = () => {
     window.statMonth = val("month");
     window.statType = $("#st").value;
