@@ -229,8 +229,16 @@ label > span:first-child {
 }
 .money-input-wrap input {
   padding-left: 28px;
-  text-align: right;
+  text-align: left;
   font-weight: 600;
+}
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
 }
 
 /* 日期快捷胶囊 */

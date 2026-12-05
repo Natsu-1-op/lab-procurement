@@ -91,8 +91,8 @@ const E = esc,
     extra = "",
   ) =>
     `<label><span>${label}${required ? "" : '<span class="opt-tag">（选填）</span>'}</span><input name="${name}" type="${type}" ${type === "number" ? 'step="0.01" min="0" inputmode="decimal"' : ""} value="${E(value)}" ${required ? "required" : ""} ${extra}></label>`,
-  moneyField = (name, label, value = "") =>
-    `<label><span>${label}</span><div class="money-input-wrap"><span class="money-prefix">¥</span><input name="${name}" type="number" step="0.01" min="0" inputmode="decimal" value="${E(value)}" placeholder="0.00" required></div></label>`;
+  moneyField = (name, label, value = "", placeholder = "0.00") =>
+    `<label><span>${label}</span><div class="money-input-wrap"><span class="money-prefix">¥</span><input name="${name}" type="text" inputmode="decimal" autocomplete="off" value="${E(value)}" placeholder="${E(placeholder)}" required></div></label>`;
 let db,
   state = {},
   session,
@@ -690,7 +690,7 @@ function collectSuggestions() {
 }
 function itemInputs(i, item = {}) {
   let drug = draftType === "drug";
-  return `<article class="draft" data-i="${i}"><div class="draft-head"><h3>条目 ${i + 1}</h3>${draft.length > 1 ? `<button type="button" class="ghost btn-sm remove" data-i="${i}">移除</button>` : ""}</div>${field("name", drug ? "药品名称" : "测试项目", item.name, true, "text", 'list="dl-name"')}${field("spec", drug ? "规格型号（如 500 mL/瓶）" : "测试说明（如 1 小时电镜、3 个样）", item.spec, true, "text", 'list="dl-spec"')}${field("quantity", drug ? "数量" : "样品数或时长", item.quantity, drug)}${moneyField("price", drug ? "价格（元）" : "测试费用（元）", item.price ?? "")}${field("vendor", drug ? "采购平台或公司" : "测试平台或机构", item.vendor || "", true, "text", 'list="dl-vendor" placeholder="填写具体平台或机构名称"')}${field("note", "补充说明", item.note, false)}</article>`;
+  return `<article class="draft" data-i="${i}"><div class="draft-head"><h3>条目 ${i + 1}</h3>${draft.length > 1 ? `<button type="button" class="ghost btn-sm remove" data-i="${i}">移除</button>` : ""}</div>${field("name", drug ? "药品名称" : "测试项目", item.name, true, "text", 'list="dl-name"')}${field("spec", drug ? "规格型号（如 500 mL/瓶）" : "测试说明（如 1 小时电镜、3 个样）", item.spec, true, "text", 'list="dl-spec"')}${field("quantity", drug ? "数量" : "样品数或时长", item.quantity, drug)}${moneyField("price", drug ? "该项总价（元）" : "测试总费用（元）", item.price ?? "", drug ? "填写该项总金额，非单价" : "填写本次测试总费用")}${field("vendor", drug ? "采购平台或公司" : "测试平台或机构", item.vendor || "", true, "text", 'list="dl-vendor" placeholder="填写具体平台或机构名称"')}${field("note", "补充说明", item.note, false)}</article>`;
 }
 function draftKey() {
   return session?.id ? `lab-draft:${session.id}` : null;
@@ -1299,7 +1299,7 @@ async function action(a, oid, iid) {
         field("name", isDrug ? "药品名称" : "测试项目", x.name) +
         field("spec", isDrug ? "规格型号" : "测试说明", x.spec) +
         field("quantity", isDrug ? "数量" : "样品数或时长", x.quantity || "", isDrug) +
-        moneyField("price", "金额（元）", money(itemPrice(x))) +
+        moneyField("price", isDrug ? "该项总价（元）" : "测试总费用（元）", money(itemPrice(x)), isDrug ? "填写该项总金额，非单价" : "填写本次测试总费用") +
         field("vendor", isDrug ? "采购平台或公司" : "测试平台或机构", x.vendor) +
         field("note", "补充说明", x.note || "", false),
       submit: "保存修改",
@@ -1356,9 +1356,9 @@ async function action(a, oid, iid) {
     const currentPrice = itemPrice(x);
     const values = await modalForm({
       title: `调整金额 · ${x.name}`,
-      description: `当前记录金额为 ${fmtMoney(currentPrice)}。如实际结算价格有出入，可在此修改并留下说明，操作将记入日志。`,
+      description: `当前记录总价为 ${fmtMoney(currentPrice)}。如实际结算总价有出入，可在此修改并留下说明，操作将记入日志。`,
       fields:
-        moneyField("price", "实际金额（元）", money(currentPrice)) +
+        moneyField("price", "实际总价（元）", money(currentPrice), "填写该项实际总金额") +
         field("reason", "调整原因", x.priceNote || ""),
       submit: "保存新金额",
     });
@@ -1556,7 +1556,7 @@ function stats() {
     $("#pick-month").onclick = async () => {
       const [year, selectedMonth] = (month || today()).split("-");
       const fields =
-        field("year", "年份", year, true, "number", 'max="9999"') +
+        field("year", "年份", year, true, "text", 'inputmode="numeric" maxlength="4"') +
         `<label><span>月份</span><select name="month">${Array.from(
           { length: 12 },
           (_, i) => {
@@ -1621,8 +1621,8 @@ function stats() {
         "规格或要求",
         "数量",
         "平台或机构",
-        "金额（元）",
-        "原申报价（元）",
+        "总价（元）",
+        "原申报总价（元）",
         "调价说明",
         "审批人",
         "备注",
