@@ -22,11 +22,14 @@ jobs:
         env:
           FIREBASE_ENV: ${{ secrets.FIREBASE_ENV }}
         run: |
-          test -n "$FIREBASE_ENV"
           mkdir -p site/config site/lib
           cp index.html app.js style.css site/
           cp lib/firebase-app.js lib/firebase-database.js site/lib/
-          printf '%s\n' "$FIREBASE_ENV" > site/config/firebase-env.js
+          if [ -n "$FIREBASE_ENV" ]; then
+            printf '%s\n' "$FIREBASE_ENV" > site/config/firebase-env.js
+          else
+            cp config/firebase-env.js site/config/firebase-env.js
+          fi
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
