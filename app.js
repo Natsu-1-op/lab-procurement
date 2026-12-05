@@ -743,7 +743,12 @@ function readDraft(raw = false) {
 function hasDraftContent() {
   return draft.some(
     (d) =>
-      d.name || d.spec || d.quantity || d.price || d.vendor || d.note,
+      d.name ||
+      d.spec ||
+      d.quantity ||
+      d.price ||
+      d.note ||
+      (d.vendor && d.vendor !== "待定"),
   );
 }
 function calcDraftTotal() {
