@@ -619,7 +619,7 @@ article,
   background: var(--warn);
 }
 .seg-approved {
-  background: var(--info);
+  background: var(--success);
 }
 .seg-done {
   background: var(--success);
@@ -684,6 +684,11 @@ article,
   font-size: var(--fs-body);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+.price-orig {
+  color: var(--text-4);
+  font-size: var(--fs-caption);
+  text-decoration: line-through;
 }
 .item-summary {
   margin-top: 4px;
@@ -811,8 +816,8 @@ article,
   color: var(--warn);
 }
 .status-approved {
-  background: var(--info-soft);
-  color: var(--info);
+  background: var(--success-soft);
+  color: var(--success);
 }
 .status-done {
   background: var(--success-soft);
