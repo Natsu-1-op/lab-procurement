@@ -1,8 +1,7 @@
 {
   "rules": {
     ".read": true,
-    ".write": true,
-    ".validate": "newData.hasChild('users') && newData.child('users/admin').exists() && newData.child('users/admin/active').val() === true && newData.child('users/admin/roles/admin').val() === true",
+    ".write": "newData.exists() && newData.child('users/admin').exists() && newData.child('users/admin/active').val() === true && newData.child('users/admin/roles/admin').val() === true",
     "users": {
       "$uid": {
         ".validate": "newData.hasChildren(['name', 'active', 'version'])",
@@ -23,12 +22,6 @@
             ".validate": "newData.isBoolean() && (($uid === 'admin' && newData.val() === true) || ($uid !== 'admin' && newData.val() === false))"
           },
           "approver": {
-            ".validate": "newData.isBoolean()"
-          },
-          "drugBuyer": {
-            ".validate": "newData.isBoolean()"
-          },
-          "testBuyer": {
             ".validate": "newData.isBoolean()"
           },
           "$other": {
@@ -75,15 +68,9 @@
         "revision": {
           ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() % 1 === 0"
         },
-        "buyer": {
-          ".validate": "newData.isString() && newData.val().length <= 64"
-        },
-        "extras": {
-          ".validate": true
-        },
         "items": {
           "$iid": {
-            ".validate": "newData.hasChildren(['id', 'name', 'status']) && newData.child('id').val() === $iid",
+            ".validate": "newData.hasChildren(['id', 'name', 'status', 'price']) && newData.child('id').val() === $iid",
             "id": {
               ".validate": "newData.isString() && newData.val().length <= 40"
             },
@@ -112,7 +99,7 @@
               ".validate": "newData.isString() && newData.val().length <= 300"
             },
             "status": {
-              ".validate": "newData.val() === 'pending' || newData.val() === 'approved' || newData.val() === 'rejected' || newData.val() === 'withdrawn' || newData.val() === 'cancelled' || newData.val() === 'done'"
+              ".validate": "newData.val() === 'pending' || newData.val() === 'approved' || newData.val() === 'rejected' || newData.val() === 'withdrawn' || newData.val() === 'cancelled'"
             },
             "reviewNote": {
               ".validate": "newData.isString() && newData.val().length <= 300"
@@ -131,21 +118,6 @@
             },
             "day": {
               ".validate": "newData.isString() && newData.val().length === 10"
-            },
-            "doneAt": {
-              ".validate": "newData.isNumber()"
-            },
-            "buyNote": {
-              ".validate": "newData.isString() && newData.val().length <= 500"
-            },
-            "attachment": {
-              ".validate": "newData.isString() && newData.val().length <= 500"
-            },
-            "payments": {
-              ".validate": true
-            },
-            "refunds": {
-              ".validate": true
             },
             "$other": {
               ".validate": false
