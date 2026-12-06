@@ -73,6 +73,9 @@ const db = {
         for (const cb of listeners) cb(snap(data));
         return { committed: true, snapshot: snap(next) };
       },
+      async once() {
+        return snap(path ? get(path) : data);
+      },
     };
   },
 };
@@ -183,7 +186,7 @@ async function loginAs(name, password = "secret") {
   assert.equal(o.items[itemIds[0]].price, 12050);
   assert.equal(o.items[itemIds[1]].price, 8000);
 
-  // 2. 审批人（老师）审批：无采购人指派、一键全过、并发冲突拦截、逐条通过与驳回
+  // 2. 审批人（老师）审批：无采购人指派、选择暂存、并发冲突自动刷新、确认弹窗金额、一键全过与逐条决策
   click("#logout");
   await tick();
   assert.equal(Object.keys(data.users.member.sessions || {}).length, 0);
@@ -193,56 +196,117 @@ async function loginAs(name, password = "secret") {
     "2",
   );
   nav("approve");
+  const reviewForm = () => w.document.querySelector(".review");
+  const submitBtn = () => w.document.querySelector(".submit-review");
+  const pickBtn = (iid, pick) =>
+    reviewForm().querySelector(`[data-item="${iid}"] [data-pick="${pick}"]`);
   assert.equal(w.document.querySelector('[name="buyer"]'), null);
-  assert.equal(w.document.querySelector(".submit-review").disabled, true);
-  click(".approve-all");
-  assert.equal(w.document.querySelector(".submit-review").disabled, false);
-  assert.match(
-    w.document.querySelector(".submit-review").textContent,
-    /确认审批 \(2\)/,
+  assert.equal(submitBtn().disabled, true);
+
+  // 只点「通过」、不碰任何输入框就切页，选择也必须保留（不能依赖 input/change 事件）
+  pickBtn(itemIds[0], "approved").click();
+  nav("history");
+  nav("approve");
+  assert.equal(
+    pickBtn(itemIds[0], "approved").getAttribute("aria-pressed"),
+    "true",
   );
-  set("[data-item]:nth-of-type(1) [name=decision]", "approved");
-  set("[data-item]:nth-of-type(2) [name=decision]", "rejected");
-  set("[data-item]:nth-of-type(2) [name=reason]", "组里还有库存");
+  assert.match(
+    w.document.querySelector(".review-counts").textContent,
+    /通过 1 项 · 驳回 0 项/,
+  );
+  assert.equal(submitBtn().disabled, true);
+
+  pickBtn(itemIds[1], "approved").click();
+  nav("history");
+  nav("approve");
+  assert.equal(submitBtn().disabled, false);
+  assert.match(submitBtn().textContent, /确认审批 \(2\)/);
+  assert.equal(
+    pickBtn(itemIds[1], "approved").getAttribute("aria-pressed"),
+    "true",
+  );
+
+  // 并发冲突：确认弹窗打开期间他人改动 revision，提交后自动刷新到最新版本
+  pickBtn(itemIds[1], "rejected").click();
+  set(`[data-item="${itemIds[1]}"] [name=reason]`, "组里还有库存");
   Object.values(data.orders)[0].revision++;
   for (const cb of listeners) cb(snap(data));
   submit(".review");
   await modal();
-  assert.match(w.document.querySelector("#toast").textContent, /已变化/);
-  nav("history");
-  nav("approve");
-  set("[data-item]:nth-of-type(1) [name=decision]", "approved");
-  set("[data-item]:nth-of-type(2) [name=decision]", "rejected");
-  set("[data-item]:nth-of-type(2) [name=reason]", "组里还有库存");
+  assert.match(
+    w.document.querySelector("#toast").textContent,
+    /审批内容已更新/,
+  );
+  assert.equal(submitBtn().disabled, true);
+  assert.equal(w.document.querySelector(".review-counts").textContent, "");
+  // 一键全过仍可用，且计数与按钮同步
+  click(".approve-all");
+  assert.equal(submitBtn().disabled, false);
+  assert.match(
+    w.document.querySelector(".review-counts").textContent,
+    /通过 2 项 · 驳回 0 项/,
+  );
+
+  // 重新决策后确认弹窗要能看到每条金额与通过项合计
+  set(`[data-item="${itemIds[0]}"] [name=decision]`, "approved");
+  set(`[data-item="${itemIds[1]}"] [name=decision]`, "rejected");
+  set(`[data-item="${itemIds[1]}"] [name=reason]`, "组里还有库存");
   submit(".review");
+  await tick();
+  assert.ok(w.document.querySelector("#modal[open] .review-summary"));
+  const summaryText = w.document.querySelector("#modal .review-summary").textContent;
+  assert.match(summaryText, /无水乙醇/);
+  assert.match(summaryText, /¥120\.50/);
+  assert.match(summaryText, /丙酮/);
+  assert.match(summaryText, /¥80\.00/);
+  assert.match(summaryText, /组里还有库存/);
+  assert.match(
+    w.document.querySelector("#modal .review-total").textContent,
+    /通过 1 项 · 合计 ¥120\.50 · 驳回 1 项/,
+  );
   await modal();
   o = Object.values(data.orders)[0];
   assert.equal(o.items[itemIds[0]].status, "approved");
   assert.equal(o.items[itemIds[0]].reviewedBy, "老师");
   assert.equal(o.items[itemIds[1]].status, "rejected");
 
-  // 3. 成员本人登录后：查看已处理、调整金额、复制再来一单
+  // 3. 成员本人登录后：已通过条目只可复制再来一单，调价与取消入口收归审批人
   click("#logout");
   await tick();
   await loginAs("成员");
   nav("mine");
   click('[data-mine-tab="handled"]');
-  click(`[data-act="adjustprice"][data-o="${o.id}"][data-i="${itemIds[0]}"]`);
-  await modal({ price: "135.20", reason: "平台含运费调价" });
-  o = Object.values(data.orders)[0];
-  assert.equal(o.items[itemIds[0]].price, 13520);
-  assert.equal(o.items[itemIds[0]].originalPrice, 12050);
-  assert.equal(o.items[itemIds[0]].priceNote, "平台含运费调价");
+  assert.equal(
+    w.document.querySelector(`[data-act="adjustprice"][data-o="${o.id}"]`),
+    null,
+  );
+  assert.equal(
+    w.document.querySelector(`[data-act="cancel"][data-o="${o.id}"]`),
+    null,
+  );
+  // 伪造按钮绕过界面：事务内的 approver 授权仍应拦截
+  const forged = w.document.createElement("button");
+  forged.dataset.act = "adjustprice";
+  forged.dataset.o = o.id;
+  forged.dataset.i = itemIds[0];
+  w.document.querySelector("#app").appendChild(forged);
+  forged.click();
+  await modal({ price: "135.20", reason: "伪造调价" });
+  await tick();
+  assert.match(w.document.querySelector("#toast").textContent, /权限/);
+  assert.equal(data.orders[o.id].items[itemIds[0]].price, 12050);
+  forged.remove();
   click(`[data-act="copy"][data-o="${o.id}"][data-i="${itemIds[0]}"]`);
   assert.equal(w.location.hash, "#/new");
-  assert.equal(w.document.querySelector('.draft [name="price"]').value, "135.20");
+  assert.equal(w.document.querySelector('.draft [name="price"]').value, "120.50");
 
-  // 4. 审批人在统计页核账（含按平台汇总、CSV 两位小数）并在全部申请按状态筛选、调价与取消
+  // 4. 审批人在统计页核账（含按平台汇总、CSV 两位小数）并在全部申请按状态/关键词筛选、调价与取消
   click("#logout");
   await tick();
   await loginAs("老师");
   nav("stats");
-  assert.match(w.document.querySelector("#app").textContent, /135\.20/);
+  assert.match(w.document.querySelector("#app").textContent, /120\.50/);
   assert.match(w.document.querySelector("#app").textContent, /阿拉丁平台/);
   let csvText = "";
   const origBlob = w.Blob;
@@ -254,7 +318,7 @@ async function loginAs(name, password = "secret") {
   w.URL.revokeObjectURL = () => {};
   w.HTMLAnchorElement.prototype.click = () => {};
   click("#csv");
-  assert.match(csvText, /"135\.20","120\.50"/);
+  assert.match(csvText, /"120\.50","120\.50"/);
   w.Blob = origBlob;
 
   nav("history");
@@ -264,10 +328,26 @@ async function loginAs(name, password = "secret") {
     w.document.querySelector("#history-list").textContent,
     /无水乙醇/,
   );
+  // 关键词只在条目字段命中时收窄到该条目，不再把同单其他条目一起带出
+  set("#history-status", "");
+  set("#history-query", "阿拉丁");
+  assert.match(w.document.querySelector("#history-list").textContent, /无水乙醇/);
+  assert.doesNotMatch(
+    w.document.querySelector("#history-list").textContent,
+    /丙酮/,
+  );
+  // 单号命中则展示整单
+  set("#history-query", o.id);
+  assert.match(w.document.querySelector("#history-list").textContent, /丙酮/);
+  set("#history-query", "");
+
   set("#history-status", "approved");
   click(`[data-act="adjustprice"][data-o="${o.id}"][data-i="${itemIds[0]}"]`);
   await modal({ price: "130.00", reason: "月结折扣" });
-  assert.equal(data.orders[o.id].items[itemIds[0]].price, 13000);
+  o = Object.values(data.orders)[0];
+  assert.equal(o.items[itemIds[0]].price, 13000);
+  assert.equal(o.items[itemIds[0]].originalPrice, 12050);
+  assert.equal(o.items[itemIds[0]].priceNote, "月结折扣");
   click(`[data-act="cancel"][data-o="${o.id}"][data-i="${itemIds[0]}"]`);
   await modal({ reason: "供应商缺货取消" });
   assert.equal(data.orders[o.id].items[itemIds[0]].status, "cancelled");
@@ -377,7 +457,9 @@ async function loginAs(name, password = "secret") {
   connectionCallback(snap(true));
   assert.equal(w.document.querySelector("#network-warning").hidden, true);
 
-  console.log("极简申购、价格调整、对账统计、双端在线与一小时超时检查全部通过");
+  console.log(
+    "极简申购、审批选择暂存与金额汇总、成员权限、价格调整、对账统计、双端在线与一小时超时检查全部通过",
+  );
   w.close();
 })().catch((e) => {
   console.error(e);

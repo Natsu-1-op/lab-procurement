@@ -125,9 +125,12 @@ const PAGES = [
 ];
 const filterMemory = { history: {}, logs: {}, mine: {} };
 const uncertainTransactions = new Set();
+// 审批页未提交的勾选按单据暂存，切页核对后回到审批页可恢复；revision 变化或提交成功后清除。
+const decisionDrafts = new Map();
 
 function resetFilters() {
   for (const key of Object.keys(filterMemory)) filterMemory[key] = {};
+  decisionDrafts.clear();
   delete window.statMonth;
   delete window.statType;
   delete window.statPerson;
@@ -187,14 +190,51 @@ function updateNetworkWarning() {
   if (submit && $("#modal").open && $("#modal").dataset.readOnly !== "true")
     submit.disabled = connectionState === false;
 }
+let lastRenderedPage = null;
+let suppressNextOnValue = false;
+function segmentedControl(label, attribute, choices, selected) {
+  const buttons = choices.map(([key, text]) =>
+    `<button type="button" ${attribute}="${E(key)}" aria-pressed="${key === selected}">${E(text)}</button>`,
+  ).join("");
+  return `<div class="segmented" role="group" aria-label="${E(label)}">${buttons}</div>`;
+}
+function focusSelectedSegment() {
+  const selected = $('.segmented button[aria-pressed="true"]');
+  if (!selected) return;
+  selected.closest(".segmented").classList.add("did-switch");
+  selected.focus({ preventScroll: true });
+}
+async function collapseCard(article) {
+  if (!article?.isConnected) return;
+  const nextCard = article.nextElementSibling;
+  const headerBottom = $("header").getBoundingClientRect().bottom;
+  const rect = article.getBoundingClientRect();
+  const wasInView = rect.bottom > headerBottom && rect.top < window.innerHeight;
+  article.style.maxHeight = `${article.offsetHeight}px`;
+  void article.offsetWidth;
+  article.classList.add("card-leaving");
+  if (
+    typeof window.matchMedia === "function" &&
+    !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  )
+    await new Promise((resolve) => setTimeout(resolve, 210));
+  if (wasInView && nextCard?.isConnected && document.activeElement === document.body) {
+    const heading = nextCard.querySelector("h3");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+    const offset = nextCard.getBoundingClientRect().top - headerBottom - 8;
+    if (offset < 0) window.scrollBy?.(0, offset);
+  }
+}
 function toast(s, isError = false) {
   const el = $("#toast");
   el.textContent = s;
   el.classList.toggle("is-error", !!isError);
-  el.style.display = "block";
+  el.classList.add("is-visible");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(
-    () => (el.style.display = "none"),
+    () => el.classList.remove("is-visible"),
     isError ? 4000 : 2500,
   );
 }
@@ -205,6 +245,7 @@ function modalForm({
   fields = "",
   submit = "保存",
   danger = false,
+  setup = null,
 }) {
   const dialog = $("#modal");
   if (dialog.open) return Promise.resolve(null);
@@ -216,6 +257,7 @@ function modalForm({
       if (settled) return;
       settled = true;
       cancelModal = null;
+      dialog.onclick = null;
       if (dialog.open) dialog.close();
       resolve(result);
       if (
@@ -234,6 +276,11 @@ function modalForm({
       finish(null);
     };
     dialog.onclose = () => finish(null);
+    dialog.onclick = readOnly
+      ? (event) => {
+          if (event.target === dialog) finish(null);
+        }
+      : null;
     cancelModal = () => finish(null);
     dialog.querySelector("#modal-close").onclick = () => finish(null);
     dialog.querySelector("#modal-cancel").onclick = () => finish(null);
@@ -261,6 +308,7 @@ function modalForm({
       finish(result);
     };
     dialog.showModal();
+    if (setup) setup(dialog);
   });
 }
 function confirmDialog(title, description, reasonLabel = "", submit = "确认") {
@@ -383,7 +431,7 @@ function log(root, kind, action, detail) {
     at: Date.now(),
   };
 }
-async function change(fn, submitButton) {
+async function change(fn, submitButton, opts = {}) {
   if (expireSessionIfIdle()) throw Error("离开页面超过 1 小时，请重新登录");
   if (busy) throw Error("操作正在提交，请稍候");
   if (connectionState === false) throw Error("网络已断开，请恢复连接后再提交");
@@ -400,6 +448,7 @@ async function change(fn, submitButton) {
     timer;
   const transactionToken = {};
   try {
+    if (opts.beforeRender) suppressNextOnValue = true;
     const transaction = db.ref().transaction(
       (root) => {
         if (timedOut) return;
@@ -448,20 +497,36 @@ async function change(fn, submitButton) {
         }, 12000);
       }),
     ]);
-    if (!result.committed) throw Error(error || "数据已变化，请刷新重试");
+    if (!result.committed) {
+      throw Error(error || "数据已变化，请刷新重试");
+    }
     touchLocalSession();
     editing = false;
     state = result.snapshot.val() || {};
+    if (opts.beforeRender) await opts.beforeRender();
     pendingRedraw = false;
     updateBanner();
+    suppressNextOnValue = false;
     render();
   } finally {
+    suppressNextOnValue = false;
+    if (pendingRedraw) updateBanner();
     clearTimeout(timer);
     busy = false;
     if (submitButton?.isConnected) {
       submitButton.innerHTML = originalButton;
       submitButton.disabled = false;
     }
+  }
+}
+
+// 并发冲突后主动拉取一次最新快照，避免停留在旧 revision 的表单上。
+async function syncLatestState() {
+  try {
+    const snapshot = await db.ref().once("value");
+    if (snapshot) state = snapshot.val() || {};
+  } catch {
+    // 订阅仍会推送最新数据，这里失败不阻断刷新
   }
 }
 
@@ -775,7 +840,7 @@ function updateDraftSummary() {
 }
 function newPage() {
   $("#app").innerHTML =
-    `<div class="page-heading"><h2>我要申请</h2><span class="heading-summary">${hasDraftContent() ? "草稿已自动保存" : ""}</span></div><div class="segmented" role="group" aria-label="申请类型"><button type="button" data-type="drug" class="${draftType === "drug" ? "is-active" : ""}" aria-pressed="${draftType === "drug"}">药品采购</button><button type="button" data-type="test" class="${draftType === "test" ? "is-active" : ""}" aria-pressed="${draftType === "test"}">送外测试</button></div>${collectSuggestions()}<form id="new">${draft.map((item, i) => itemInputs(i, item)).join("")}<button type="button" class="btn-dashed" id="add">${icon("new")}<span>新增条目</span></button><div class="sticky-submit"><span class="sticky-submit-info">共 <strong>${draft.length}</strong> 项 · 合计 <strong>${fmtMoney(calcDraftTotal())}</strong></span><button type="submit">提交申请</button></div></form>`;
+    `<div class="page-heading"><h2>我要申请</h2><span class="heading-summary">${hasDraftContent() ? "草稿已自动保存" : ""}</span></div>${segmentedControl("申请类型", "data-type", [["drug", "药品采购"], ["test", "送外测试"]], draftType)}${collectSuggestions()}<form id="new">${draft.map((item, i) => itemInputs(i, item)).join("")}<button type="button" class="btn-dashed" id="add">${icon("new")}<span>新增条目</span></button><div class="sticky-submit"><span class="sticky-submit-info">共 <strong>${draft.length}</strong> 项 · 合计 <strong>${fmtMoney(calcDraftTotal())}</strong></span><button type="submit">提交申请</button></div></form>`;
   document.querySelectorAll("[data-type]").forEach((button) => {
     button.onclick = async () => {
       const next = button.dataset.type;
@@ -795,6 +860,7 @@ function newPage() {
       draftType = next;
       saveDraft(false);
       render();
+      focusSelectedSegment();
     };
   });
   $("#add").onclick = () => {
@@ -802,6 +868,13 @@ function newPage() {
     draft.push({});
     saveDraft(false);
     render();
+    const added = $("#new .draft:last-of-type");
+    if (added) {
+      editing = true;
+      added.classList.add("card-highlight");
+      added.querySelector('input[name="name"]')?.focus({ preventScroll: true });
+      added.scrollIntoView?.({ block: "start", behavior: "auto" });
+    }
   };
   document.querySelectorAll(".remove").forEach(
     (b) =>
@@ -1022,7 +1095,7 @@ function hasMineUnread() {
 
 function actionsFor(item, order, view) {
   const isMine = order.applicant === session.id;
-  const canAdjust = isMine || role("approver");
+  const canAdjust = role("approver");
   if (view === "mine" && isMine) {
     if (item.status === "pending")
       return [
@@ -1031,8 +1104,12 @@ function actionsFor(item, order, view) {
       ];
     if (isEffectiveItem(item))
       return [
-        ["cancel", "取消此项", "danger"],
-        ["adjustprice", "调整金额", "secondary"],
+        ...(canAdjust
+          ? [
+              ["cancel", "取消此项", "danger"],
+              ["adjustprice", "调整金额", "secondary"],
+            ]
+          : []),
         ["copy", "再来一单", "ghost"],
       ];
     if (["rejected", "withdrawn", "cancelled"].includes(item.status))
@@ -1091,15 +1168,10 @@ function mine() {
       .join("")}</article>`;
   if (recentOrderId) setTimeout(() => (recentOrderId = null), 1600);
   $("#app").innerHTML =
-    `<h2>我的申请</h2><div class="segmented" role="group" aria-label="申请状态">${[
-      ["pending", "待审批", pendingList.length],
-      ["handled", "已处理", handledList.length],
-    ]
-      .map(
-        ([key, label, count]) =>
-          `<button type="button" data-mine-tab="${key}" class="${mineTab === key ? "is-active" : ""}" aria-pressed="${mineTab === key}">${label} (${count})</button>`,
-      )
-      .join("")}</div>${all.length ? '<div class="filter-bar"><label class="filter-search"><span>搜索</span><input id="mine-query" type="search" placeholder="条目名称、规格、平台或单号"></label></div>' : ""}<div id="mine-list"></div>`;
+    `<h2>我的申请</h2>${segmentedControl("申请状态", "data-mine-tab", [
+      ["pending", `待审批 (${pendingList.length})`],
+      ["handled", `已处理 (${handledList.length})`],
+    ], mineTab)}${all.length ? '<div class="filter-bar"><label class="filter-search"><span>搜索</span><input id="mine-query" type="search" placeholder="条目名称、规格、平台或单号"></label></div>' : ""}<div id="mine-list"></div>`;
   const updateMine = () => {
     const query = ($("#mine-query")?.value || "").trim().toLowerCase();
     const filtered = visible.filter((o) => orderMatchesQuery(o, query));
@@ -1117,16 +1189,20 @@ function mine() {
   updateMine();
   document.querySelectorAll("[data-mine-tab]").forEach((button) => {
     button.onclick = () => {
+      if (button.dataset.mineTab === mineTab) return;
       mineTab = button.dataset.mineTab;
       mine();
+      focusSelectedSegment();
     };
   });
 }
 
 function approve() {
-  let list = orders().filter((o) =>
-    Object.values(o.items || {}).some((x) => x.status === "pending"),
-  );
+  const list = orders()
+    .filter((o) =>
+      Object.values(o.items || {}).some((x) => x.status === "pending"),
+    )
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
   const pendingItems = list.reduce(
     (sum, o) =>
       sum +
@@ -1141,77 +1217,164 @@ function approve() {
         .reduce((s, x) => s + itemPrice(x), 0),
     0,
   );
-  $("#app").innerHTML =
-    `<div class="page-heading"><h2>审批待办</h2><span class="heading-summary">待审 ${list.length} 单 · ${pendingItems} 项 · ${fmtMoney(pendingAmount)}</span></div>${
-      list.length
-        ? list
-            .map(
-              (o) =>
-                `<article>${orderHeader(o)}<form class="review" data-o="${E(o.id)}" data-rev="${E(o.revision)}">${Object.values(
-                  o.items || {},
-                )
-                  .filter((x) => x.status === "pending")
-                  .map(
-                    (x) =>
-                      `<div class="item" data-item="${E(x.id)}">${itemDetail(x)}<select class="sr-select" name="decision" required><option value="">选择审批结果</option><option value="approved">通过</option><option value="rejected">驳回</option></select><div class="decision-group" role="group" aria-label="审批结果"><button type="button" class="decision-btn" data-pick="approved">通过</button><button type="button" class="decision-btn" data-pick="rejected">驳回</button></div><div class="reason-field" hidden>${field("reason", "驳回理由", "", false)}</div></div>`,
-                  )
-                  .join(
-                    "",
-                  )}<div class="card-actions"><button type="button" class="secondary btn-sm approve-all">全部通过</button><span class="spacer"></span><button type="submit" class="submit-review" disabled>确认审批</button></div></form></article>`,
-            )
-            .join("")
-        : `<div class="empty-state"><p>暂无待审批申请，所有申请都已处理</p></div>`
-    }`;
-  document.querySelectorAll(".review").forEach((f) => {
+  const app = $("#app");
+  if (!app.querySelector("#approval-totals")) {
+    app.innerHTML = '<div class="page-heading"><h2>审批待办</h2><span id="approval-totals" class="heading-summary"></span></div>';
+  }
+  const totals = $("#approval-totals");
+  totals.textContent = `待审 ${list.length} 单 · ${pendingItems} 项 · ${fmtMoney(pendingAmount)}`;
+  const revisions = new Map(list.map((o) => [o.id, String(o.revision)]));
+  const cards = new Map();
+  for (const form of app.querySelectorAll(".review")) {
+    const card = form.closest("article");
+    if (revisions.get(form.dataset.o) === form.dataset.rev) {
+      cards.set(form.dataset.o, card);
+    } else {
+      decisionDrafts.delete(form.dataset.o);
+      card.remove();
+    }
+  }
+  if (!list.length) {
+    if (!app.querySelector(".empty-state"))
+      app.insertAdjacentHTML("beforeend", '<div class="empty-state"><p>暂无待审批申请，所有申请都已处理</p></div>');
+    return;
+  }
+  app.querySelector(".empty-state")?.remove();
+  let previous = totals.parentElement;
+  const newForms = [];
+  for (const order of list) {
+    const existing = cards.get(order.id);
+    if (existing) {
+      if (previous.nextElementSibling !== existing) previous.after(existing);
+      previous = existing;
+      continue;
+    }
+    const items = Object.values(order.items || {}).filter((x) => x.status === "pending");
+    const rows = items.map((item, index) => {
+      const reasonId = `review-reason-${E(order.id)}-${index}`;
+      return `<div class="item" data-item="${E(item.id)}">${itemDetail(item)}
+        <input type="hidden" name="decision">
+        <div class="decision-group" role="group" aria-label="${E(item.name)}审批结果">
+          <button type="button" class="decision-btn" aria-pressed="false" data-pick="approved">通过</button>
+          <button type="button" class="decision-btn" aria-pressed="false" aria-expanded="false" aria-controls="${reasonId}" data-pick="rejected">驳回</button>
+        </div>
+        <div id="${reasonId}" class="reason-field" aria-hidden="true"><div class="reason-inner">
+          <label><span>驳回理由</span><input name="reason" type="text" disabled aria-describedby="${reasonId}-error"></label>
+          <p class="reason-error" id="${reasonId}-error" hidden>请填写此项的驳回理由</p>
+        </div></div>
+      </div>`;
+    }).join("");
+    previous.insertAdjacentHTML("afterend", `<article>${orderHeader(order)}
+      <form class="review" data-o="${E(order.id)}" data-rev="${E(order.revision)}" novalidate>
+        ${rows}
+        <div class="card-actions"><button type="button" class="secondary btn-sm approve-all">全部通过</button>
+          <span class="review-counts" aria-live="polite"></span>
+          <button type="submit" class="submit-review" disabled>确认审批</button>
+        </div>
+      </form></article>`);
+    previous = previous.nextElementSibling;
+    newForms.push({ form: previous.querySelector(".review"), order });
+  }
+  newForms.forEach(({ form: f, order }) => {
     const submitBtn = f.querySelector(".submit-review");
+    const counts = f.querySelector(".review-counts");
     const itemNodes = [...f.querySelectorAll("[data-item]")];
     const syncSubmitBtn = () => {
-      const decided = itemNodes.filter((el) =>
-        ["approved", "rejected"].includes(
-          el.querySelector('[name="decision"]')?.value,
-        ),
-      ).length;
-      submitBtn.disabled = decided < itemNodes.length;
-      submitBtn.textContent =
-        decided > 0 ? `确认审批 (${decided})` : "确认审批";
+      const decisions = itemNodes.map((el) => val("decision", el));
+      const approved = decisions.filter((decision) => decision === "approved").length;
+      const rejected = decisions.filter((decision) => decision === "rejected").length;
+      const decided = approved + rejected;
+      counts.textContent = decided ? `通过 ${approved} 项 · 驳回 ${rejected} 项` : "";
+      submitBtn.disabled = decided !== itemNodes.length;
+      submitBtn.textContent = decided > 0 ? `确认审批 (${decided})` : "确认审批";
     };
-    syncSubmitBtn();
+    function setDecision(el, value) {
+      const normalized = ["approved", "rejected"].includes(value) ? value : "";
+      el.querySelector('[name="decision"]').value = normalized;
+      const isRejected = normalized === "rejected";
+      const reason = el.querySelector('[name="reason"]');
+      const box = el.querySelector(".reason-field");
+      for (const btn of el.querySelectorAll("[data-pick]")) {
+        const selected = btn.dataset.pick === normalized;
+        btn.setAttribute("aria-pressed", String(selected));
+        btn.classList.toggle("is-approved", selected && !isRejected);
+        btn.classList.toggle("is-rejected", selected && isRejected);
+        if (btn.dataset.pick === "rejected") btn.setAttribute("aria-expanded", String(isRejected));
+      }
+      box.classList.toggle("is-open", isRejected);
+      box.setAttribute("aria-hidden", String(!isRejected));
+      reason.disabled = !isRejected;
+      reason.required = isRejected;
+      if (!isRejected) {
+        reason.value = "";
+        reason.removeAttribute("aria-invalid");
+        el.querySelector(".reason-error").hidden = true;
+      }
+      editing = true;
+    }
+    const persistDraft = () => {
+      decisionDrafts.set(order.id, {
+        revision: order.revision,
+        items: Object.fromEntries(
+          itemNodes.map((el) => [
+            el.dataset.item,
+            {
+              status: val("decision", el),
+              reason: val("reason", el),
+            },
+          ]),
+        ),
+      });
+    };
     itemNodes.forEach((el) => {
       const dec = el.querySelector('[name="decision"]');
-      const box = el.querySelector(".reason-field");
-      const syncDecision = () => {
-        const v = dec.value;
-        el.querySelectorAll("[data-pick]").forEach((btn) => {
-          btn.classList.toggle(
-            "is-approved",
-            v === "approved" && btn.dataset.pick === "approved",
-          );
-          btn.classList.toggle(
-            "is-rejected",
-            v === "rejected" && btn.dataset.pick === "rejected",
-          );
-        });
-        const isRej = v === "rejected";
-        box.hidden = !isRej;
-        if (!isRej) el.querySelector('[name="reason"]').value = "";
+      const reason = el.querySelector('[name="reason"]');
+      const syncFromHidden = () => {
+        setDecision(el, dec.value);
         syncSubmitBtn();
       };
-      dec.addEventListener("change", syncDecision);
-      dec.addEventListener("input", syncDecision);
-      el.querySelectorAll("[data-pick]").forEach((btn) => {
-        btn.onclick = () => {
-          dec.value = btn.dataset.pick;
-          dec.dispatchEvent(new Event("change", { bubbles: true }));
-          if (btn.dataset.pick === "rejected")
-            el.querySelector('[name="reason"]').focus();
-        };
+      dec.addEventListener("input", syncFromHidden);
+      dec.addEventListener("change", syncFromHidden);
+      reason.addEventListener("input", () => {
+        if (reason.value.trim()) {
+          reason.removeAttribute("aria-invalid");
+          el.querySelector(".reason-error").hidden = true;
+        }
       });
+      el.querySelector(".decision-group").onclick = (event) => {
+        const button = event.target.closest("[data-pick]");
+        if (!button) return;
+        setDecision(el, button.dataset.pick);
+        persistDraft();
+        syncSubmitBtn();
+        if (button.dataset.pick === "rejected") reason.focus();
+      };
     });
-    f.querySelector(".approve-all").onclick = () => {
-      f.querySelectorAll('[name="decision"]').forEach((select) => {
-        select.value = "approved";
-        select.dispatchEvent(new Event("change", { bubbles: true }));
+    f.addEventListener("input", persistDraft);
+    f.addEventListener("change", persistDraft);
+    const cachedDraft = decisionDrafts.get(order.id);
+    if (cachedDraft && cachedDraft.revision === order.revision) {
+      itemNodes.forEach((el) => {
+        const saved = cachedDraft.items?.[el.dataset.item];
+        if (!saved) return;
+        if (["approved", "rejected"].includes(saved.status))
+          setDecision(el, saved.status);
+        if (saved.status === "rejected" && saved.reason) {
+          const reason = el.querySelector('[name="reason"]');
+          reason.value = saved.reason;
+          reason.removeAttribute("aria-invalid");
+          el.querySelector(".reason-error").hidden = true;
+        }
       });
+      editing = false;
+    } else if (cachedDraft) {
+      decisionDrafts.delete(order.id);
+    }
+    syncSubmitBtn();
+    f.querySelector(".approve-all").onclick = () => {
+      itemNodes.forEach((el) => setDecision(el, "approved"));
+      persistDraft();
+      syncSubmitBtn();
     };
     f.onsubmit = async (e) => {
       e.preventDefault();
@@ -1225,51 +1388,107 @@ function approve() {
         decisions.some((d) => !["approved", "rejected"].includes(d.status))
       )
         return toast("请先为所有条目选择通过或驳回", true);
-      if (decisions.some((d) => d.status === "rejected" && !d.reason))
-        return toast("驳回须填写理由", true);
-      const summary = `<ul class="review-summary">${decisions.map((d, i) => `<li><strong>${d.status === "approved" ? "通过" : "驳回"}</strong> ${E(itemNodes[i].querySelector("b").textContent)}${d.reason ? `<div class="muted">${E(d.reason)}</div>` : ""}</li>`).join("")}</ul>`;
+      let firstMissing;
+      decisions.forEach((decision, index) => {
+        if (decision.status !== "rejected" || decision.reason) return;
+        const item = itemNodes[index];
+        const reason = item.querySelector('[name="reason"]');
+        reason.setAttribute("aria-invalid", "true");
+        item.querySelector(".reason-error").hidden = false;
+        firstMissing ??= reason;
+      });
+      if (firstMissing) {
+        firstMissing.focus();
+        firstMissing.scrollIntoView?.({ block: "nearest" });
+        return;
+      }
+      const reviewed = decisions.map((d, i) => ({
+        ...d,
+        name: itemNodes[i].querySelector("b").textContent,
+        amount: itemPrice(order.items?.[d.id] || {}),
+      }));
+      const approvedDecisions = reviewed.filter(
+        (d) => d.status === "approved",
+      );
+      const rejectedCount = reviewed.length - approvedDecisions.length;
+      const approvedTotal = approvedDecisions.reduce(
+        (sum, d) => sum + d.amount,
+        0,
+      );
+      const summary = `<ul class="review-summary">${reviewed
+        .map(
+          (d) =>
+            `<li><div class="review-line"><strong>${d.status === "approved" ? "通过" : "驳回"}</strong><span class="review-name">${E(d.name)}</span><span class="review-amount">${fmtMoney(d.amount)}</span></div>${d.reason ? `<div class="muted">${E(d.reason)}</div>` : ""}</li>`,
+        )
+        .join(
+          "",
+        )}<li class="review-total">通过 ${approvedDecisions.length} 项 · 合计 ${fmtMoney(approvedTotal)}${rejectedCount ? ` · 驳回 ${rejectedCount} 项` : ""}</li></ul>`;
       if (
         !(await modalForm({
           title: "确认整单审批",
-          description: "提交后通过条目将直接计入课题组账单记录。",
+          description: decisions.every((d) => d.status === "rejected")
+            ? "提交后，这些条目将以已驳回归档，申请人可以查看理由。"
+            : "通过的条目将计入课题组账单，提交前请核对审批结果。",
           fields: summary,
           submit: "确认审批",
         }))
       )
         return;
+      const cardEl = f.closest("article");
+      const resultSummary = counts.textContent;
+      f.inert = true;
       handle(
-        change((root) => {
-          authorize(root, "approver");
-          let o = root.orders[f.dataset.o];
-          if (!o || o.revision !== +f.dataset.rev)
-            throw Error("申请内容已变化，请重新查看");
-          const now = Date.now();
-          const day = dayFromTs(now);
-          for (const d of decisions) {
-            let x = o.items[d.id];
-            if (x.status !== "pending") throw Error("申请状态已变化");
-            x.status = d.status;
-            x.reviewNote = d.reason;
-            x.reviewedAt = now;
-            x.reviewedBy = session.name;
-            if (d.status === "approved") x.day = day;
+        (async () => {
+          try {
+            await change(
+              (root) => {
+                authorize(root, "approver");
+                let o = root.orders[f.dataset.o];
+                if (!o || o.revision !== +f.dataset.rev)
+                  throw Error("申请内容已变化，请重新查看");
+                const now = Date.now();
+                const day = dayFromTs(now);
+                for (const d of decisions) {
+                  let x = o.items[d.id];
+                  if (x.status !== "pending") throw Error("申请状态已变化");
+                  x.status = d.status;
+                  x.reviewNote = d.reason;
+                  x.reviewedAt = now;
+                  x.reviewedBy = session.name;
+                  if (d.status === "approved") x.day = day;
+                }
+                o.revision++;
+                log(
+                  root,
+                  "business",
+                  "审批申请",
+                  JSON.stringify({
+                    单号: o.id,
+                    结果: decisions.map((d) => ({
+                      条目: o.items[d.id].name,
+                      金额: money(itemPrice(o.items[d.id])),
+                      结果: statuses[d.status],
+                      原因: d.reason,
+                    })),
+                  }),
+                );
+              },
+              submitBtn,
+              { beforeRender: () => collapseCard(cardEl) },
+            );
+            decisionDrafts.delete(order.id);
+            toast(`已完成审批 · ${resultSummary}`);
+          } catch (err) {
+            if (!/已变化|请重新查看|数据已变化/.test(err.message || ""))
+              throw err;
+            decisionDrafts.delete(order.id);
+            await syncLatestState();
+            render();
+            toast("审批内容已更新，请重新确认", true);
+          } finally {
+            f.inert = false;
           }
-          o.revision++;
-          log(
-            root,
-            "business",
-            "审批申请",
-            JSON.stringify({
-              单号: o.id,
-              结果: decisions.map((d) => ({
-                条目: o.items[d.id].name,
-                金额: money(itemPrice(o.items[d.id])),
-                结果: statuses[d.status],
-                原因: d.reason,
-              })),
-            }),
-          );
-        }, submitBtn).then(() => toast("已完成审批")),
+        })(),
       );
     };
   });
@@ -1280,17 +1499,30 @@ async function action(a, oid, iid) {
     x = o?.items?.[iid];
   if (!o) throw Error("申请不存在");
   if (a === "copy") {
-    draftType = o.type;
-    draft = [
-      {
+    const copied = {
         name: x.name || "",
         spec: x.spec || "",
         quantity: x.quantity || "",
         price: money(itemPrice(x)),
         vendor: x.vendor || "",
         note: x.note || "",
-      },
-    ];
+      };
+    let append = false;
+    if (hasDraftContent()) {
+      const sameType = draftType === o.type;
+      const choice = await modalForm({
+        title: "已有申请草稿",
+        description: sameType
+          ? `当前草稿有 ${draft.length} 项，可以将此条目追加进去。`
+          : "当前草稿与此条目的申请类型不同，替换后原草稿将被覆盖。",
+        submit: sameType ? `追加为第 ${draft.length + 1} 项` : "替换草稿",
+        readOnly: true,
+      });
+      if (!choice) return false;
+      append = sameType;
+    }
+    draftType = o.type;
+    draft = append ? [...draft, copied] : [copied];
     saveDraft(false);
     goPage("new");
     toast("已复制到申请表单");
@@ -1364,14 +1596,32 @@ async function action(a, oid, iid) {
       description: `当前记录总价为 ${fmtMoney(currentPrice)}。如实际结算总价有出入，可在此修改并留下说明，操作将记入日志。`,
       fields:
         moneyField("price", "实际总价（元）", money(currentPrice), "填写该项实际总金额") +
+        '<p class="price-comparison" aria-live="polite"></p>' +
         field("reason", "调整原因", x.priceNote || ""),
       submit: "保存新金额",
+      setup(dialog) {
+        const input = dialog.querySelector('[name="price"]');
+        const comparison = dialog.querySelector(".price-comparison");
+        const update = () => {
+          try {
+            const next = cents(input.value.trim());
+            const difference = next - currentPrice;
+            const changeText = difference === 0 ? "金额不变" :
+              `${difference > 0 ? "增加" : "减少"} ${fmtMoney(Math.abs(difference))}`;
+            comparison.textContent = `原金额 ${fmtMoney(currentPrice)} → 新金额 ${fmtMoney(next)}，${changeText}`;
+          } catch {
+            comparison.textContent = "请输入有效金额，最多两位小数";
+          }
+        };
+        input.addEventListener("input", update);
+        update();
+      },
     });
     if (!values) return false;
     const nextPrice = cents(values.price),
       reason = values.reason;
     await change((root) => {
-      authorize(root, "ownerOrApprover", oid);
+      authorize(root, "approver", oid);
       let y = root.orders[oid].items[iid];
       if (!isEffectiveItem(y)) throw Error("仅已通过条目可调整金额");
       const beforePrice = itemPrice(y);
@@ -1394,6 +1644,13 @@ async function action(a, oid, iid) {
         }),
       );
     });
+    const button = [...document.querySelectorAll('[data-act="adjustprice"]')]
+      .find((element) => element.dataset.o === oid && element.dataset.i === iid);
+    const amount = button?.closest('.item')?.querySelector('.item-amount');
+    if (amount) {
+      amount.classList.add('amount-highlight');
+      amount.scrollIntoView?.({ block: 'nearest', behavior: 'auto' });
+    }
     toast(`已将 ${x.name} 金额调整为 ${fmtMoney(nextPrice)}`);
     return false;
   }
@@ -1433,7 +1690,7 @@ async function action(a, oid, iid) {
     if (!result) return false;
     const reason = result.reason;
     await change((root) => {
-      authorize(root, "ownerOrApprover", oid);
+      authorize(root, "approver", oid);
       let y = root.orders[oid].items[iid];
       if (!isEffectiveItem(y)) throw Error("条目状态已变化");
       y.status = "cancelled";
@@ -1472,13 +1729,26 @@ function formatMonthLabel(ym) {
 }
 
 function stats() {
-  let rows = [];
+  const previousBody = $("#stats-body");
+  let readingAnchor;
+  if (previousBody && window.scrollY > 0) {
+    const top = Math.max(0, $("header").getBoundingClientRect().bottom);
+    for (const row of previousBody.querySelectorAll("[data-stat-anchor]")) {
+      const bounds = row.getBoundingClientRect();
+      if (bounds.bottom > top && bounds.top < window.innerHeight) {
+        readingAnchor = { key: row.dataset.statAnchor, top: bounds.top };
+        break;
+      }
+    }
+  }
+  const rows = [];
   for (const o of orders()) {
-    for (const x of Object.values(o.items || {})) {
+    for (const [itemId, x] of Object.entries(o.items || {})) {
       if (!isEffectiveItem(x)) continue;
       const day = x.day || dayFromTs(x.reviewedAt || o.createdAt);
       const amount = itemPrice(x);
       rows.push({
+        itemId,
         day,
         type: o.type,
         person: o.applicantName,
@@ -1500,9 +1770,24 @@ function stats() {
     type = window.statType || "",
     person = window.statPerson || "";
   let currentFiltered = [];
-  $("#app").innerHTML =
-    `${subHeader("支出统计", '<button class="secondary btn-sm" id="csv">导出 CSV</button>')}<div id="stats-body"></div><p class="download-hint">如微信内无法下载 CSV，请点右上角在浏览器中打开</p>`;
-  const updateStats = () => {
+  if (!previousBody) {
+    $("#app").innerHTML =
+      `${subHeader("支出统计", '<button class="secondary btn-sm" id="csv">导出 CSV</button>')}<div id="stats-body"></div><p class="download-hint">如微信内无法下载 CSV，请点右上角在浏览器中打开</p>`;
+  }
+  const body = $("#stats-body");
+  const updateStats = (userChangedFilter = true) => {
+    const animate = userChangedFilter &&
+      !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const previousWidths = new Map();
+    if (animate) {
+      for (const fill of body.querySelectorAll(".bar-fill")) {
+        const trackWidth = fill.parentElement.getBoundingClientRect().width;
+        if (trackWidth > 0) {
+          const width = 100 * fill.getBoundingClientRect().width / trackWidth;
+          previousWidths.set(fill.closest(".bar-row").dataset.statAnchor, width);
+        }
+      }
+    }
     window.statMonth = month;
     window.statType = type;
     window.statPerson = person;
@@ -1531,7 +1816,11 @@ function stats() {
                   4,
                   Math.round((Math.abs(v) / maxVal) * 100),
                 );
-                return `<div class="bar-row ${clickable && person === k ? "is-selected" : ""}" ${clickable ? `data-pick-person="${E(k)}"` : ""}><span class="bar-name">${E(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><span class="bar-val">${fmtMoney(v)}</span></div>`;
+                const key = JSON.stringify([title, k]);
+                const previous = previousWidths.get(key) ?? 0;
+                const moving = animate && Math.abs(previous - pct) > 0.1;
+                const startWidth = moving ? `;--bar-from:${previous}%` : "";
+                return `<div class="bar-row ${clickable && person === k ? "is-selected" : ""}" data-stat-anchor="${E(key)}" ${clickable ? `data-pick-person="${E(k)}"` : ""}><span class="bar-name">${E(k)}</span><div class="bar-track"><div class="bar-fill${moving ? " bar-changing" : ""}" style="width:${pct}%${startWidth}"></div></div><span class="bar-val">${fmtMoney(v)}</span></div>`;
               })
               .join("")
           : '<div class="muted">暂无数据</div>'
@@ -1542,7 +1831,7 @@ function stats() {
       byDay[r.day] ??= [];
       byDay[r.day].push(r);
     }
-    $("#stats-body").innerHTML =
+    body.innerHTML =
       `<div class="card stats-hero"><div class="month-stepper"><button type="button" class="secondary" id="prev-month" aria-label="${month.length === 4 ? "上一年" : "上个月"}">${icon("back")}</button><button type="button" class="ghost month-label" id="pick-month" aria-label="选择月份">${formatMonthLabel(month)}</button><button type="button" class="secondary" id="next-month" aria-label="${month.length === 4 ? "下一年" : "下个月"}">${icon("arrow")}</button></div><div class="chip-group" style="justify-content:center;margin-bottom:10px"><button type="button" class="pill-btn ${month === today().slice(0, 7) ? "is-active" : ""}" data-quick-month="${today().slice(0, 7)}">本月</button><button type="button" class="pill-btn ${month === today().slice(0, 4) ? "is-active" : ""}" data-quick-month="${today().slice(0, 4)}">本年</button><button type="button" class="pill-btn ${month === "" ? "is-active" : ""}" data-quick-month="">全部</button></div><div class="muted">已通过总支出</div><div class="stats-display">${fmtMoney(total)}</div><div class="stats-sub">共 ${currentFiltered.length} 项记录</div></div><div class="stats-chips"><div class="chip-group"><button type="button" class="pill-btn ${type === "" ? "is-active" : ""}" data-stat-type="">全部</button><button type="button" class="pill-btn ${type === "drug" ? "is-active" : ""}" data-stat-type="drug">药品采购</button><button type="button" class="pill-btn ${type === "test" ? "is-active" : ""}" data-stat-type="test">送外测试</button></div></div>${renderBars((r) => (r.type === "drug" ? "药品采购" : "送外测试"), "按类型")}${renderBars((r) => r.person, "按申请人（点击可筛选）", true)}${renderBars((r) => r.vendor, "按平台 / 机构")}${
         Object.keys(byDay).length
           ? Object.entries(byDay)
@@ -1551,7 +1840,7 @@ function stats() {
                 return `<div class="date-group-title">${E(d)} · 小计 ${fmtMoney(sub)}</div><div class="card">${items
                   .map(
                     (r) =>
-                      `<div class="record-line"><div><div style="font-weight:500">${E(r.name)} <span class="muted">· ${E(r.person)}</span></div><div class="muted">${E(r.vendor)} · ${E(r.order)}${r.priceNote ? ` · ${E(r.priceNote)}` : ""}</div></div><span class="record-amt">${fmtMoney(r.amount)}</span></div>`,
+                      `<div class="record-line" data-stat-anchor="${E(JSON.stringify(["item", r.order, r.itemId]))}"><div><div style="font-weight:500">${E(r.name)} <span class="muted">· ${E(r.person)}</span></div><div class="muted">${E(r.vendor)} · ${E(r.order)}${r.priceNote ? ` · ${E(r.priceNote)}` : ""}</div></div><span class="record-amt">${fmtMoney(r.amount)}</span></div>`,
                   )
                   .join("")}</div>`;
               })
@@ -1614,7 +1903,15 @@ function stats() {
         updateStats();
       };
   };
-  updateStats();
+  updateStats(false);
+  if (readingAnchor) {
+    const row = Array.from(body.querySelectorAll("[data-stat-anchor]"))
+      .find((element) => element.dataset.statAnchor === readingAnchor.key);
+    if (row) {
+      const offset = row.getBoundingClientRect().top - readingAnchor.top;
+      if (Math.abs(offset) > 1) window.scrollBy?.(0, offset);
+    }
+  }
   $("#csv").onclick = () => {
     const csvRows = [
       [
@@ -1688,30 +1985,42 @@ function history() {
       )}</select></label><label><span>类型</span><select id="history-type"><option value="">全部类型</option><option value="drug">药品采购</option><option value="test">送外测试</option></select></label><label class="filter-search"><span>关键词</span><input id="history-query" type="search" placeholder="申请人、条目、平台或单号"></label></div><div id="history-list"></div>`;
   const matchStatus = (x, s) =>
     !s || x.status === s || (s === "approved" && x.status === "done");
+  const itemHit = (x, query) =>
+    [x.name, x.spec, x.vendor].some((value) =>
+      String(value || "").toLowerCase().includes(query),
+    );
+  const orderHit = (o, query) =>
+    [o.id, o.applicantName].some((value) =>
+      String(value || "").toLowerCase().includes(query),
+    );
   const update = () => {
     const status = $("#history-status").value,
       type = $("#history-type").value,
       query = $("#history-query").value.trim().toLowerCase();
-    const filtered = list.filter(
-      (o) =>
-        (!type || o.type === type) &&
-        (!status ||
-          Object.values(o.items || {}).some((x) => matchStatus(x, status))) &&
-        orderMatchesQuery(o, query),
-    );
+    const cards = [];
+    for (const o of list) {
+      if (type && o.type !== type) continue;
+      const statusItems = Object.values(o.items || {}).filter((x) =>
+        matchStatus(x, status),
+      );
+      // 单号/申请人命中时展示该单符合状态的全部条目；否则只保留条目自身命中的记录。
+      const shown = !query
+        ? statusItems
+        : orderHit(o, query)
+          ? statusItems
+          : statusItems.filter((x) => itemHit(x, query));
+      if (!shown.length) continue;
+      cards.push(
+        `<article>${orderHeader(o)}${shown
+          .map(
+            (x) =>
+              `<div class="item">${itemDetail(x, true, o.createdAt)}${renderItemActions(x, o, "history")}</div>`,
+          )
+          .join("")}</article>`,
+      );
+    }
     $("#history-list").innerHTML =
-      filtered
-        .map(
-          (o) =>
-            `<article>${orderHeader(o)}${Object.values(o.items || {})
-              .filter((x) => matchStatus(x, status))
-              .map(
-                (x) =>
-                  `<div class="item">${itemDetail(x, true, o.createdAt)}${renderItemActions(x, o, "history")}</div>`,
-              )
-              .join("")}</article>`,
-        )
-        .join("") || '<div class="empty-state">没有找到符合条件的申请</div>';
+      cards.join("") || '<div class="empty-state">没有找到符合条件的申请</div>';
   };
   $("#history-status").value = filterMemory.history.status || "";
   $("#history-type").value = filterMemory.history.type || "";
@@ -2175,6 +2484,8 @@ function render() {
     return;
   }
   if (!session) return renderLogin();
+  const pageChanged = page !== lastRenderedPage;
+  lastRenderedPage = page;
   session.roles = user().roles || {};
   nav();
   $("#app").onclick = null;
@@ -2190,6 +2501,7 @@ function render() {
   else if (page === "password") password();
   else {
     page = "new";
+    lastRenderedPage = "new";
     if (location.hash !== pageHash("new")) {
       try {
         window.history.replaceState(null, "", pageHash("new"));
@@ -2198,6 +2510,12 @@ function render() {
       }
     }
     newPage();
+  }
+  if (pageChanged) {
+    const appEl = $("#app");
+    appEl.classList.remove("page-enter");
+    void appEl.offsetWidth;
+    appEl.classList.add("page-enter");
   }
 }
 function refreshListView() {
@@ -2287,6 +2605,34 @@ setInterval(() => {
     if (!expireSessionIfIdle()) touchLocalSession();
   }
 }, 60000);
+
+async function copyOrderId(button) {
+  const orderId = button.dataset.copyId;
+  try {
+    await navigator.clipboard.writeText(orderId);
+  } catch {
+    if (!button.isConnected || $("#modal").open) return;
+    modalForm({
+      title: "手动复制单号",
+      fields: field("orderId", "可长按复制", orderId, false, "text", "readonly"),
+      readOnly: true,
+      submit: "完成",
+    });
+    const input = $('#modal [name="orderId"]');
+    input.focus();
+    input.select();
+    return;
+  }
+  if (!button.isConnected) return;
+  button.classList.add("is-copied");
+  button.textContent = "已复制";
+  clearTimeout(button._copyTimer);
+  button._copyTimer = setTimeout(() => {
+    button.classList.remove("is-copied");
+    button.textContent = orderId;
+  }, 1200);
+}
+
 document.addEventListener("click", (e) => {
   const refreshBtn = e.target.closest("#update-refresh");
   if (refreshBtn) {
@@ -2299,19 +2645,13 @@ document.addEventListener("click", (e) => {
   }
   const toastEl = e.target.closest("#toast");
   if (toastEl) {
-    toastEl.style.display = "none";
+    toastEl.classList.remove("is-visible");
     clearTimeout(toastTimer);
     return;
   }
   const copyBtn = e.target.closest("[data-copy-id]");
   if (copyBtn) {
-    const text = copyBtn.dataset.copyId;
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).then(
-        () => toast(`已复制单号 ${text}`),
-        () => toast(`单号：${text}`),
-      );
-    } else toast(`单号：${text}`);
+    copyOrderId(copyBtn);
     return;
   }
   let back = e.target.closest("[data-back]");
@@ -2376,6 +2716,11 @@ try {
       clearTimeout(timeout);
       state = snap.val() || {};
       loading = false;
+      if (suppressNextOnValue && page === "approve" && active() &&
+          (user()?.roles?.admin || user()?.roles?.approver)) {
+        pendingRedraw = true;
+        return;
+      }
       if (
         session &&
         active() &&
