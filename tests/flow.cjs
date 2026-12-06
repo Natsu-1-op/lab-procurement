@@ -145,6 +145,8 @@ async function loginAs(name, password = "secret") {
   await tick();
   // 1. 登录并验证多条目带价格申请与实时合计、草稿持久化、hash路由
   assert.equal(w.document.querySelector("#login-confirm").hidden, true);
+  assert.equal([...w.document.querySelectorAll("#names option")].some(option => option.value === "管理员"), false);
+  assert.ok([...w.document.querySelectorAll("#names option")].some(option => option.value === "老师"));
   await loginAs("成员");
   assert.equal(w.document.querySelector('[data-page="buy"]'), null);
   set(".draft [name=name]", "无水乙醇");
@@ -334,20 +336,31 @@ async function loginAs(name, password = "secret") {
   );
   assert.equal(data.users.approver.sessions[tokC], undefined);
 
-  // 6. 管理员：人员管理（无采购角色、隐身管理员）、日志清除、断网超时、备份与一键重置
+  // 管理员参与的业务日志只对管理员显示。
+  data.logs.hiddenActor = {kind:"business",action:"提交申请",actor:"管理员",at:Date.now(),detail:"仅管理员操作的记录"};
+  data.logs.hiddenDetail = {kind:"business",action:"备注",actor:"成员",at:Date.now(),detail:"管理员参与的记录"};
+  data.logs.visibleBusiness = {kind:"business",action:"备注",actor:"成员",at:Date.now(),detail:"普通业务记录"};
+  await loginAs("老师");
+  nav("logs");
+  assert.doesNotMatch(w.document.querySelector("#log-list").textContent, /管理员/);
+  assert.match(w.document.querySelector("#log-list").textContent, /普通业务记录/);
+  click("#logout");
+  await tick();
+
+  // 6. 管理员：人员管理、日志清除、断网超时、备份与一键重置
+  assert.equal([...w.document.querySelectorAll("#names option")].some(option => option.value === "管理员"), false);
   await loginAs("管理员");
+  nav("logs");
+  assert.match(w.document.querySelector("#log-list").textContent, /仅管理员操作的记录/);
+  assert.match(w.document.querySelector("#log-list").textContent, /管理员参与的记录/);
   nav("people");
   click('[data-person="roles"][data-id="member"]');
   assert.equal(w.document.querySelector('#modal [name="drugBuyer"]'), null);
   assert.ok(w.document.querySelector('#modal [name="approver"]'));
   click("#modal-cancel");
   await tick();
-  click('[data-person="toggle"][data-id="admin"]');
-  await tick();
-  assert.match(
-    w.document.querySelector("#toast").textContent,
-    /该账号暂不支持修改/,
-  );
+  assert.equal(w.document.querySelector('[data-person][data-id="admin"]'), null);
+  assert.doesNotMatch(w.document.querySelector("#app").textContent, /管理员/);
   nav("logs");
   click("#clear-logs");
   await modal();

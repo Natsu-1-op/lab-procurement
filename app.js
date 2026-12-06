@@ -276,6 +276,11 @@ function confirmDialog(title, description, reasonLabel = "", submit = "确认") 
 function user() {
   return state.users?.[session?.id];
 }
+function adminNames() {
+  return new Set(Object.values(state.users || {})
+    .filter((u) => u.roles?.admin === true && typeof u.name === "string" && u.name)
+    .map((u) => u.name));
+}
 function hasValidSessionIn(u) {
   return !!(
     u &&
@@ -552,7 +557,7 @@ function login() {
 }
 function renderLogin() {
   const users = Object.values(state.users || {})
-    .filter((u) => u.active)
+    .filter((u) => u.active && !u.roles?.admin)
     .map((u) => `<option value="${E(u.name)}">`)
     .join("");
   $("#who").textContent = "";
@@ -1786,8 +1791,10 @@ function formatLogEntry(x) {
 }
 
 function logs() {
+  const hiddenNames = adminNames();
   const list = Object.values(state.logs || {})
-    .filter((x) => role("admin") || x.kind === "business")
+    .filter((x) => role("admin") || (x.kind === "business" &&
+      ![...hiddenNames].some((name) => x.actor === name || String(x.detail || "").includes(name))))
     .sort((a, b) => b.at - a.at);
   $("#app").innerHTML =
     `${subHeader("操作日志", role("admin") ? '<button id="clear-logs" class="danger btn-sm">清除日志</button>' : "")}<div class="filter-bar"><label><span>日志类型</span><select id="log-type"><option value="">全部类型</option><option value="business">业务操作</option>${role("admin") ? '<option value="person">人员管理</option>' : ""}</select></label><label class="filter-search"><span>关键词</span><input id="log-query" type="search" placeholder="操作人、内容或单号"></label></div><div id="log-list"></div>`;
@@ -1872,9 +1879,9 @@ function logs() {
 }
 
 function people() {
-  let list = Object.entries(state.users || {}).sort(
-    ([, a], [, b]) => Number(!!b.active) - Number(!!a.active),
-  );
+  let list = Object.entries(state.users || {})
+    .filter(([, u]) => !u.roles?.admin)
+    .sort(([, a], [, b]) => Number(!!b.active) - Number(!!a.active));
   $("#app").innerHTML =
     `${subHeader("人员管理")}<div class="card"><form id="adduser" class="row" style="align-items:end">${field("name", "新增成员姓名")}<button style="flex:0 0 auto">新增成员</button></form></div>${list
       .map(([uid, u]) => {
